@@ -7,7 +7,7 @@ The per-source playbooks (selectors, what to collect, review rules) live in the 
 ## The standard
 
 This repo follows the house CLI standard (template `alexjmiller5/cli`, AGENTS.md):
-- Everything user-specific is config (`scripts/finance_config.py`): credential command, per-source secret reference, CDP port, SMS sender, profile dir, fallback host. The owner's values live in nix-config. Never commit an item ID, vault ID, hostname, phone number or personal name. This repo is public.
+- Everything user-specific is config (`scripts/finance_config.py`): credential command, per-source credential item, CDP port, SMS sender, profile dir, fallback host. The owner's values live in nix-config. Never commit an item ID, vault ID, hostname, phone number or personal name. This repo is public.
 - Unknown or mistyped settings stop the run and name the setting.
 - Tests use `scripts/test_config.toml` (fake values) and never touch a live credential service.
 

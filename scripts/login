@@ -92,7 +92,7 @@ CONSUMED: dict[str, dict] = {"sms": {}, "mail": {}}
 DENY_MAIL = re.compile(r"(?i)suspicious|fraud|unauthorized|locked|unusual|declined|dispute")
 
 # Per-bank login mechanics. Keep in step with the playbook for <source>.
-# item        - True when the source has a saved credential (sources.<source>.secret in config)
+# item        - True when the source has a saved credential (sources.<source>.item in config)
 # ready       - JS returning true once the login form is actually usable
 # fill        - [(selector, which credential)] in order
 # submit      - selector to click, or JS
@@ -344,7 +344,7 @@ FLOWS: dict[str, dict] = {
 
 def op_read(source: str, field: str) -> str:
     """Fetch a field straight into this process; never log the value."""
-    r = finance_config.credential(CONFIG, finance_config.source(CONFIG, source, "secret"), field)
+    r = finance_config.credential(CONFIG, finance_config.source(CONFIG, source, "item"), field)
     if r.returncode != 0:
         raise SystemExit(f"credential read failed for {field} ({source}): {r.stderr.strip()[:200]}")
     return r.stdout.strip()
@@ -605,7 +605,7 @@ for _k in ("user", "pass", "submit", "code", "overlays"):
 
 
 def totp_code(source: str) -> str | None:
-    r = finance_config.credential(CONFIG, finance_config.source(CONFIG, source, "secret"), CONFIG["otp_field"])
+    r = finance_config.credential(CONFIG, finance_config.source(CONFIG, source, "item"), CONFIG["otp_field"])
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
 

@@ -9,10 +9,10 @@ import tomllib
 from pathlib import Path
 
 NAME = "finance-scrape"
-# field: the one credential field a single-secret source (public) reads
-SOURCE_KEYS = {"secret": str, "port": int, "sms_sender": str, "field": str}
+# field: the one credential field a single-value source (public) reads
+SOURCE_KEYS = {"item": str, "port": int, "sms_sender": str, "field": str}
 TOP = {
-    # argv that prints one credential field; {secret} and {field} are filled in
+    # argv that prints one credential field; {item} and {field} are filled in
     "credential_command": list,
     # field name that makes credential_command print the current TOTP code
     "otp_field": str,
@@ -71,9 +71,9 @@ def source(config: dict, name: str, key: str):
     return value
 
 
-def credential(config: dict, secret: str, field: str, timeout_s: int = 120) -> subprocess.CompletedProcess:
+def credential(config: dict, item: str, field: str, timeout_s: int = 120) -> subprocess.CompletedProcess:
     """Run the configured credential command for one field. The value stays in this process."""
     if not config["credential_command"]:
         raise SystemExit(f"{NAME}: credential_command is not set; add it to {path()}")
-    argv = [part.replace("{secret}", secret).replace("{field}", field) for part in config["credential_command"]]
+    argv = [part.replace("{item}", item).replace("{field}", field) for part in config["credential_command"]]
     return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout_s)

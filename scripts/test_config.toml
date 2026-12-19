@@ -1,113 +1,113 @@
 # Test fixture: fake secrets, the author-independent shape of a real config.
-credential_command = ["fixture-credential", "{secret}", "{field}"]
+credential_command = ["fixture-credential", "{item}", "{field}"]
 
 [sources.amazon]
-secret = "fixture/amazon"
+item = "fixture/amazon"
 port = 9408
 
 [sources.amc]
-secret = "fixture/amc"
+item = "fixture/amc"
 port = 9425
 
 [sources.american]
-secret = "fixture/american"
+item = "fixture/american"
 port = 9412
 
 [sources.amtrak]
-secret = "fixture/amtrak"
+item = "fixture/amtrak"
 port = 9418
 
 [sources.bilt]
-secret = "fixture/bilt"
+item = "fixture/bilt"
 port = 9407
 sms_sender = "55512"
 
 [sources.bofa]
-secret = "fixture/bofa"
+item = "fixture/bofa"
 port = 9400
 sms_sender = "55515"
 
 [sources.chipotle]
-secret = "fixture/chipotle"
+item = "fixture/chipotle"
 port = 9422
 
 [sources.coinbase]
-secret = "fixture/coinbase"
+item = "fixture/coinbase"
 port = 9427
 
 [sources.delta]
-secret = "fixture/delta"
+item = "fixture/delta"
 port = 9413
 
 [sources.etrade]
-secret = "fixture/etrade"
+item = "fixture/etrade"
 port = 9401
 sms_sender = "55524"
 
 [sources.everbank]
-secret = "fixture/everbank"
+item = "fixture/everbank"
 port = 9402
 sms_sender = "55527"
 
 [sources.fidelity]
-secret = "fixture/fidelity"
+item = "fixture/fidelity"
 port = 9403
 sms_sender = "55530"
 
 [sources.hilton]
-secret = "fixture/hilton"
+item = "fixture/hilton"
 port = 9420
 
 [sources.hyatt]
-secret = "fixture/hyatt"
+item = "fixture/hyatt"
 port = 9419
 
 [sources.jetblue]
-secret = "fixture/jetblue"
+item = "fixture/jetblue"
 port = 9411
 
 [sources.marriott]
-secret = "fixture/marriott"
+item = "fixture/marriott"
 port = 9421
 
 [sources.qatar]
-secret = "fixture/qatar"
+item = "fixture/qatar"
 port = 9424
 
 [sources.singapore]
-secret = "fixture/singapore"
+item = "fixture/singapore"
 port = 9416
 
 [sources.tap]
-secret = "fixture/tap"
+item = "fixture/tap"
 port = 9417
 
 [sources.uber]
-secret = "fixture/uber"
+item = "fixture/uber"
 port = 9409
 
 [sources.uber_wallet]
-secret = "fixture/uber_wallet"
+item = "fixture/uber_wallet"
 port = 9426
 
 [sources.united]
-secret = "fixture/united"
+item = "fixture/united"
 port = 9414
 
 [sources.us_bank]
-secret = "fixture/us_bank"
+item = "fixture/us_bank"
 port = 9404
 sms_sender = "55553"
 
 [sources.venmo]
-secret = "fixture/venmo"
+item = "fixture/venmo"
 port = 9405
 
 [sources.wells_fargo]
-secret = "fixture/wells_fargo"
+item = "fixture/wells_fargo"
 port = 9406
 sms_sender = "55558"
 
 [sources.public]
-secret = "fixture/public"
+item = "fixture/public"
 field = "secret"

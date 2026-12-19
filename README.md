@@ -28,19 +28,19 @@ Needs `soma` on PATH, and Google Chrome. The tests also need `soma`, `node` and 
 `~/.config/finance-scrape/config.toml`, or the path in `$FINANCE_SCRAPE_CONFIG`:
 
 ```toml
-# Prints one credential field. {secret} is the source's secret, {field} the field name.
-credential_command = ["pass", "show", "{secret}/{field}"]
+# Prints one credential field. {item} is the source's item, {field} the field name.
+credential_command = ["pass", "show", "{item}/{field}"]
 otp_field = "otp"                 # field name that prints the current TOTP code
 profiles_dir = "~/.local/state/finance-scrape/sessions"
 sms_read_fallback_host = ""       # ssh host whose Messages also gets the used code marked read
 
 [sources.bofa]
-secret = "banks/bofa"             # anything your credential_command understands
+item = "banks/bofa"             # anything your credential_command understands
 port = 9400                       # fixed CDP port for this source's own Chrome profile
 sms_sender = "12345"              # the short code its 2FA texts come from
 
 [sources.public]
-secret = "brokers/public"
+item = "brokers/public"
 field = "api-secret"              # the one field public-history reads
 ```
 

@@ -778,9 +778,9 @@ def main() -> int:
     try:
         ns["op_read"]("unconfigured", "password")
     except SystemExit as error:
-        assert "sources.unconfigured.secret" in str(error), error
+        assert "sources.unconfigured.item" in str(error), error
     else:
-        raise AssertionError("a missing secret must stop the run and name the setting")
+        raise AssertionError("a missing item must stop the run and name the setting")
 
     pages = [{"id": "other", "url": "https://example.org"},
              {"id": "bank", "url": "https://bank.example/login"}]
