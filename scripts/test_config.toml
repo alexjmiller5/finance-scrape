@@ -110,3 +110,4 @@ sms_sender = "55558"
 
 [sources.public]
 secret = "fixture/public"
+field = "secret"

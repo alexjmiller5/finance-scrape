@@ -18,8 +18,8 @@ def token():
     import httpx
 
     login = runpy.run_path(str(Path(__file__).with_name("login")))
-    # sources.public.secret names the saved Public API secret; the field is "credential"
-    secret = login["op_read"]("public", "credential")
+    field = login["finance_config"].source(login["CONFIG"], "public", "field")
+    secret = login["op_read"]("public", field)
     # CLI auto-refresh persists its token, including a plaintext fallback.
     response = httpx.post(
         BASE + "/userapiauthservice/personal/access-tokens",

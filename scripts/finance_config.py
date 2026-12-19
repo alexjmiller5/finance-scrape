@@ -9,7 +9,8 @@ import tomllib
 from pathlib import Path
 
 NAME = "finance-scrape"
-SOURCE_KEYS = {"secret": str, "port": int, "sms_sender": str}
+# field: the one credential field a single-secret source (public) reads
+SOURCE_KEYS = {"secret": str, "port": int, "sms_sender": str, "field": str}
 TOP = {
     # argv that prints one credential field; {secret} and {field} are filled in
     "credential_command": list,

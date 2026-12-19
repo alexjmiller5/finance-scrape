@@ -38,6 +38,10 @@ sms_read_fallback_host = ""       # ssh host whose Messages also gets the used c
 secret = "banks/bofa"             # anything your credential_command understands
 port = 9400                       # fixed CDP port for this source's own Chrome profile
 sms_sender = "12345"              # the short code its 2FA texts come from
+
+[sources.public]
+secret = "brokers/public"
+field = "api-secret"              # the one field public-history reads
 ```
 
 `finance-scrape login --list` shows every source and its port. A source with no setting stops with the exact setting it needs.
