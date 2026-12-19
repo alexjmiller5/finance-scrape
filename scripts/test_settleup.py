@@ -97,8 +97,8 @@ pl = su.plan(lines, m, txns, overlays={}, people=people, me={"Me"}, group="trip-
 by_line = {s["line"]: s for s in pl["shares"]}
 assert by_line[2]["amount"] == -12.03 and by_line[2]["source_id"] == "a", "share = charge minus friends' portions (34.25 - 2*11.11)"
 assert 3 not in by_line and 4 not in by_line, "lines paid only for friends carry no share"
-assert by_line[5]["counterparty"] == "p-f1" and by_line[5]["amount"] == -9.0 and "source" not in by_line[5]
-assert by_line[6]["counterparty"] == "p-me" and by_line[6]["amount"] == -25.0, "unmatched self-paid stays standalone"
+assert by_line[5]["counterparty_id"] == "p-f1" and by_line[5]["amount"] == -9.0 and "source" not in by_line[5]
+assert by_line[6]["counterparty_id"] == "p-me" and by_line[6]["amount"] == -25.0, "unmatched self-paid stays standalone"
 ov = {o["id"]: o for o in pl["overlays"]}
 assert ov["card:a"]["category"] is None and ov["card:a"]["group"] == "trip-1", "the category moves to the shares"
 assert ov["card:b"]["excluded"] == 1 and ov["card:b"]["category"] == "Dining", "a charge fronted for friends is excluded in the group"

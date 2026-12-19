@@ -122,7 +122,7 @@ def main() -> None:
     # never appears in the stories feed at all (only its refund does). Only
     # balance-funded rows count; the funding
     # side comes from venmo_statement_lines (the statement CSV, matched by txn_id).
-    funded = (" AND id NOT IN (SELECT txn_id FROM venmo_statement_lines WHERE txn_id IS NOT NULL AND deleted_at IS NULL"
+    funded = (" AND 'venmo:' || id NOT IN (SELECT txn_id FROM venmo_statement_lines WHERE txn_id IS NOT NULL AND deleted_at IS NULL"
               " AND ((amount < 0 AND coalesce(funding_source, '') NOT IN ('', 'Venmo balance'))"
               " OR type = 'Refunded transaction'))"  # the stories feed shows the refund but never the refunded payment: net zero
               if args.source == "venmo" else "")

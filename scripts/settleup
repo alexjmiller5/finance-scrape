@@ -34,8 +34,8 @@ Every expense line that involves you:
   with --parent that is bigger than its lines leaves the rest as your own
   share (you itemized only the friends' parts). An unmatched line (cash,
   outside the ledger) becomes a standalone share with your own people id as
-  counterparty.
-- A friend paid: a standalone share for your portion, counterparty the payer.
+  counterparty_id.
+- A friend paid: a standalone share for your portion, counterparty_id the payer.
 
 Transfers are not shares: the payment rows that settled them (Venmo, Zelle,
 Apple Cash) get overlay excluded, `Trip Settlement`, the group. A single
@@ -89,7 +89,7 @@ CLAIM_DAYS = 60  # a hand-checked settlement may predate the transfer line by we
 NAMED_TOL = 0.08  # the card printed the exact native amount: only the rate differs
 PRINTED_SLACK = 0.02  # a printed amount this close (tip, rounding) is a weaker match, further off a different purchase
 P2P = re.compile(r"^(sent to|received from|transfer to|from |to )|zelle|apple cash|\batm\b|withdr|\bbank\b", re.I)
-SHARE_COLS = ("id", "date", "amount", "category_id", "source", "source_id", "counterparty", "group", "origin", "note")
+SHARE_COLS = ("id", "date", "amount", "category_id", "source", "source_id", "counterparty_id", "group", "origin", "note")
 OVERLAY_COLS = ("id", "source", "source_id", "group", "category_id", "excluded", "note")
 EDGE_COLS = ("id", "from_kind", "from_ref", "to_kind", "to_ref", "field", "rel", "detail", "asserted_by")
 
@@ -368,7 +368,7 @@ def plan(lines, matches, txns, overlays, people, me, group, rates, settlements, 
             if not me_id:
                 skipped.append({"line": l["n"], "purpose": l["purpose"], "why": "no people id for me"}); continue
             unmatched.append({"line": l["n"], "purpose": l["purpose"], "usd": line_usd(l, rates), "mine": round(mine, 2)})
-            share(l, -mine, category(l["purpose"]), "purpose", counterparty=me_id,
+            share(l, -mine, category(l["purpose"]), "purpose", counterparty_id=me_id,
                   suffix=" (no matching transaction found: paid in cash or outside the ledger)")
             continue
         friend = next((p for p in payers if p not in me and p in people), None)
@@ -376,7 +376,7 @@ def plan(lines, matches, txns, overlays, people, me, group, rates, settlements, 
             skipped.append({"line": l["n"], "purpose": l["purpose"], "why": f"no people id for {', '.join(p for p in payers if p not in me)}", "mine": round(mine, 2)})
             continue
         co = sum(v for k, v in l["payers"].items() if k in me)
-        share(l, -mine, category(l["purpose"]), "purpose", counterparty=people[friend],
+        share(l, -mine, category(l["purpose"]), "purpose", counterparty_id=people[friend],
               suffix=f" (I co-paid {_fmt(co)} {l['currency']} outside the ledger)" if co else "")
 
     # settle-up transfers: the payment rows that moved the money
@@ -592,7 +592,7 @@ def main():
               "stale_shares": [s["id"] for s in stale], "stale_parents": stale_parents,
               "writes": {k: len(v) for k, v in w.items()}}
     if a.verbose:
-        report["share_rows"] = [{k: s.get(k) for k in ("line", "date", "amount", "category", "source", "source_id", "counterparty", "note")} for s in p["shares"]]
+        report["share_rows"] = [{k: s.get(k) for k in ("line", "date", "amount", "category", "source", "source_id", "counterparty_id", "note")} for s in p["shares"]]
     print(json.dumps(report, indent=1, ensure_ascii=False, default=str))
     if a.dry_run:
         return
