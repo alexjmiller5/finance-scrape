@@ -88,7 +88,7 @@ CHAT_DB = Path.home() / "Library/Messages/chat.db"
 # What this run used, for the cleanup after it: sender handle -> chat rowid in
 # the chat.db the code came from, and Gmail message id -> subject.
 CONSUMED: dict[str, dict] = {"sms": {}, "mail": {}}
-# A login email that mentions any of these is a warning Alex must see: never touched.
+# A login email that mentions any of these is a warning the owner must see: never touched.
 DENY_MAIL = re.compile(r"(?i)suspicious|fraud|unauthorized|locked|unusual|declined|dispute")
 
 # Per-bank login mechanics. Keep in step with the playbook for <source>.
@@ -399,7 +399,7 @@ _NS_JUNK = re.compile(
 
 def _sms_rows(con, apple_ts: int):
     """Recent inbound messages. With SMS_DB_HOST set, read the same query from that
-    Mac over ssh - Messages syncs to the mini within seconds but can lag this laptop
+    Mac over ssh - Messages can sync to another Mac within seconds but lag this one
     by minutes, and a code is only good for five."""
     q = ("SELECT m.text, m.attributedBody, h.id, cmj.chat_id FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID "
          "LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID "
@@ -610,7 +610,7 @@ def totp_code(source: str) -> str | None:
 
 
 def email_code(sender_hint: str, after: datetime, timeout_s: int = 150) -> str | None:
-    """A code that arrives by email instead of SMS: newest message from the site since `after`, via gog (laptop only)."""
+    """A code that arrives by email instead of SMS: newest message from the site since `after`, via gog."""
     import base64
     import html as _html
     deadline = time.time() + timeout_s

@@ -521,7 +521,7 @@ def test_remote_sms_code_does_not_open_local_messages():
 
 
 def test_sms_mark_read_fallback_and_skip():
-    """imsg read where the code was read; the laptop by handle if that fails; else one skip line."""
+    """imsg read where the code was read; the fallback host by handle if that fails; else one skip line."""
     def attempt(env, results):
         m = _login_module()
         m["SMS_READ_FALLBACK"] = "fallback-host"
@@ -542,7 +542,7 @@ def test_sms_mark_read_fallback_and_skip():
 
     line, calls = attempt({}, [1, 0])
     assert calls[1][:2] == ["ssh", "-o"] and "fallback-host" in calls[1]
-    assert calls[1][-1] == "imsg read --to 73981", "chat ids are per-machine; the laptop resolves by handle"
+    assert calls[1][-1] == "imsg read --to 73981", "chat ids are per-machine; the fallback host resolves by handle"
     assert line == "cleanup: sms chat marked read on fallback-host", line
 
     line, calls = attempt({}, [1, 255])
