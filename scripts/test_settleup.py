@@ -7,7 +7,9 @@
 import importlib.machinery
 from pathlib import Path
 
-su = importlib.machinery.SourceFileLoader("settleup", str(Path(__file__).with_name("settleup"))).load_module()
+import test_support
+
+su = test_support.load("settleup", "settleup")
 
 HEADER = '"Who paid","Amount","Currency","For whom","Split amounts","Purpose","Category","Date & time","Timezone","Exchange rate","Converted amount","Type","Receipt"'
 

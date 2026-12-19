@@ -8,7 +8,9 @@ import importlib.machinery
 import json
 from pathlib import Path
 
-pn = importlib.machinery.SourceFileLoader("plan_navs", str(Path(__file__).with_name("plan-navs"))).load_module()
+import test_support
+
+pn = test_support.load("plan_navs", "plan-navs")
 AGENT = "agent:test"
 
 

@@ -8,8 +8,9 @@ import importlib.machinery
 from datetime import date
 from pathlib import Path
 
-se = importlib.machinery.SourceFileLoader(
-    "statement_earnings", str(Path(__file__).with_name("statement-earnings"))).load_module()
+import test_support
+
+se = test_support.load("statement_earnings", "statement-earnings")
 
 
 def raises(fn, text):

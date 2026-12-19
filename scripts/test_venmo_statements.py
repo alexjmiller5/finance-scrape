@@ -10,8 +10,9 @@ import io
 import unittest
 from pathlib import Path
 
-v = importlib.machinery.SourceFileLoader(
-    "venmo_statements", str(Path(__file__).with_name("venmo-statements"))).load_module()
+import test_support
+
+v = test_support.load("venmo_statements", "venmo-statements")
 
 HEADER = ["ID", "Datetime", "Type", "Status", "Amount (total)", "Funding Source", "Destination",
           "Beginning Balance", "Ending Balance", "From", "To", "Note", "Amount (tip)", "Amount (fee)"]

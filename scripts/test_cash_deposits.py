@@ -7,7 +7,9 @@
 import importlib.machinery
 from pathlib import Path
 
-mod = importlib.machinery.SourceFileLoader("cash_deposits", str(Path(__file__).with_name("cash-deposits"))).load_module()
+import test_support
+
+mod = test_support.load("cash_deposits", "cash-deposits")
 
 
 def dep(day, amount, reviewed=None):

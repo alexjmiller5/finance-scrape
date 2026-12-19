@@ -10,10 +10,11 @@ import json
 import sqlite3
 import unittest
 from pathlib import Path
+
+import test_support
 from unittest.mock import patch
 
-br = importlib.machinery.SourceFileLoader(
-    "bofa_rewards", str(Path(__file__).with_name("bofa-rewards"))).load_module()
+br = test_support.load("bofa_rewards", "bofa-rewards")
 
 
 def row(amount="$10.00", rewards="26.25 15.00 11.25", state="Pending"):

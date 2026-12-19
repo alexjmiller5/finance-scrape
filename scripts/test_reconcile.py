@@ -8,9 +8,11 @@ import contextlib
 import importlib.machinery
 import io
 from pathlib import Path
+
+import test_support
 from unittest.mock import patch
 
-mod = importlib.machinery.SourceFileLoader("reconcile", str(Path(__file__).with_name("reconcile"))).load_module()
+mod = test_support.load("reconcile", "reconcile")
 
 
 def check(cash, units, stored=True):
