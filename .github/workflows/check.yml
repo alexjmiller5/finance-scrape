@@ -10,5 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - uses: oven-sh/setup-bun@v2
       - run: uv tool install git+https://github.com/alexjmiller5/soma
       - run: for t in scripts/test_*.py; do uv run --quiet --script "$t" || exit 1; done

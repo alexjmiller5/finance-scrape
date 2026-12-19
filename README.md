@@ -21,7 +21,7 @@ programs.finance-scrape = {
 };
 ```
 
-Needs `soma` on PATH, and Google Chrome. The tests also need `soma` and `node`. `ben-capture` also needs `bun`.
+Needs `soma` on PATH, and Google Chrome. The tests also need `soma`, `node` and `bun`. `ben-capture` also needs `bun`.
 
 ## Config
 
