@@ -62,7 +62,7 @@ A parent filed by anyone keeps its decision: the category rides onto the shares.
 import argparse, csv, datetime as dt, hashlib, io, json, re, subprocess, sys
 from collections import defaultdict
 
-# first match wins; values are categories.name
+# first match wins; values are categories.name (writes store the matching categories.id)
 RULES = [(r"spectrum|wi-?fi|internet", "Internet"),
          (r"\bgas bill|electric|utilit|con ?ed|coned|water bill|\bbills?\b", "Utilities"),
          (r"\brent\b", "Rent"),
@@ -89,8 +89,8 @@ CLAIM_DAYS = 60  # a hand-checked settlement may predate the transfer line by we
 NAMED_TOL = 0.08  # the card printed the exact native amount: only the rate differs
 PRINTED_SLACK = 0.02  # a printed amount this close (tip, rounding) is a weaker match, further off a different purchase
 P2P = re.compile(r"^(sent to|received from|transfer to|from |to )|zelle|apple cash|\batm\b|withdr|\bbank\b", re.I)
-SHARE_COLS = ("id", "date", "amount", "category", "source", "source_id", "counterparty", "group", "origin", "note")
-OVERLAY_COLS = ("id", "source", "source_id", "group", "category", "excluded", "note")
+SHARE_COLS = ("id", "date", "amount", "category_id", "source", "source_id", "counterparty", "group", "origin", "note")
+OVERLAY_COLS = ("id", "source", "source_id", "group", "category_id", "excluded", "note")
 EDGE_COLS = ("id", "from_kind", "from_ref", "to_kind", "to_ref", "field", "rel", "detail", "asserted_by")
 
 
@@ -303,7 +303,7 @@ def plan(lines, matches, txns, overlays, people, me, group, rates, settlements, 
                "origin": "settleup", "note": note, "line": l["n"], **extra}
         shares.append(row)
         net["shares"] += row["amount"]
-        edge(l["n"], "shares", sid, "category", l["purpose"] or "(no purpose)", "low" if cat == "Unsure" else ("high" if basis == "parent" else "medium"),
+        edge(l["n"], "shares", sid, "category_id", l["purpose"] or "(no purpose)", "low" if cat == "Unsure" else ("high" if basis == "parent" else "medium"),
              category_basis=basis, payer=payer, split=mine, total=l["total"], currency=l["currency"],
              parent=f"{extra['source']}:{extra['source_id']}" if extra.get("source") else None)
 
@@ -331,7 +331,7 @@ def plan(lines, matches, txns, overlays, people, me, group, rates, settlements, 
             overlay(key, protect=False, category=own_cat or category(ls[0]["purpose"]), excluded=1,
                     note=f"Settle Up {group}: paid for {', '.join(names)} ({'; '.join(l['purpose'] for l in ls)}), repaid in the settle-up")
             for l in ls:
-                edge(l["n"], "overlay", oid, "category", l["purpose"], "medium", fronted_for=names)
+                edge(l["n"], "overlay", oid, "category_id", l["purpose"], "medium", fronted_for=names)
             fronted.append({"parent": oid, "amount": t["amount"], "lines": [l["n"] for l in ls]})
             continue
         total = round(t["amount"] + (usd - mine), 2)
@@ -423,7 +423,7 @@ def plan(lines, matches, txns, overlays, people, me, group, rates, settlements, 
         net["settled"] += p["amount"]
         for l in ls or [None]:
             n = l["n"] if l else "transfers"
-            edge(n, "overlay", oid, "category", (l["purpose"] if l else "") or why or "settlement", "high" if not why else "medium",
+            edge(n, "overlay", oid, "category_id", (l["purpose"] if l else "") or why or "settlement", "high" if not why else "medium",
                  transfer=desc or None, checked_by_hand=why or None)
     net["residual"] = round(net["paid"] - net["shares"] + net["settled"], 2)
     return {"shares": shares, "overlays": list(ovs.values()), "edges": edges, "held": held, "skipped": skipped,
@@ -437,6 +437,12 @@ def fresh(o: dict, since: str, group: str) -> bool:
 
 def _norm(v):
     return round(v, 2) if isinstance(v, float) else v
+
+
+def with_ids(rows: list[dict], ids: dict) -> list[dict]:
+    """Planned rows as stored: the category name the plan reasons with becomes its categories.id."""
+    return [{**{k: v for k, v in r.items() if k != "category"}, "category_id": ids[r["category"]] if r["category"] else None}
+            if "category" in r else r for r in rows]
 
 
 def diff(p: dict, stored: dict) -> dict:
@@ -508,6 +514,7 @@ def main():
     categories = soma("sql", "SELECT id, name, kind, parent_id FROM categories WHERE deleted_at IS NULL")
     load_families(categories)
     kinds = {r["name"]: r["kind"] for r in categories}
+    cat_id, cat_name = {r["name"]: r["id"] for r in categories}, {r["id"]: r["name"] for r in categories}
     fixed = {int(n): tuple(ref.split(":", 1)) for spec in a.parent for ns, _, ref in [spec.partition("=")] for n in ns.split(",")}
     explicit = [s.partition("=")[0].partition(":") for s in a.settlement] + [(src, ":", sid) for src, sid in set(fixed.values())]
     cols = 'source, source_id, date, amount, name, category, excluded, "group"'
@@ -517,10 +524,13 @@ def main():
     keys = {f"{t['source']}:{t['source_id']}" for t in [*txns, *payments]}
     overlays = {}
     for chunk in [sorted(keys)[i:i + 400] for i in range(0, len(keys), 400)]:
-        for o in soma("sql", f'SELECT id, source, source_id, category, excluded, "group", note, updated_at FROM overlay WHERE deleted_at IS NULL AND id IN ({qlist(chunk)})'):
+        for o in soma("sql", f'SELECT id, source, source_id, category_id, excluded, "group", note, updated_at FROM overlay WHERE deleted_at IS NULL AND id IN ({qlist(chunk)})'):
+            o["category"] = cat_name.get(o["category_id"])
             o["fresh"] = fresh(o, a.protect_since, a.group)
             overlays[o["id"]] = o
     shares_now = soma("sql", f'SELECT * FROM shares WHERE "group" = {q(a.group)} OR (source IS NOT NULL AND source || \':\' || source_id IN ({qlist(keys)}))')
+    for x in shares_now:
+        x["category"] = cat_name.get(x.get("category_id"))
     foreign = {f"{s['source']}:{s['source_id']}" for s in shares_now if s["source"] and s["deleted_at"] is None and (s["group"] != a.group or s["origin"] != "settleup")}
     for t in [*txns, *payments]:
         k = f"{t['source']}:{t['source_id']}"
@@ -557,7 +567,7 @@ def main():
     p = plan(lines, m, txns, overlays, people, me, a.group, rates, a.settlement, payments, pay_people,
              evidence=a.evidence or "settleup-export", asserted_by=a.asserted_by, spending=spending)
     # a share category someone edited after the import stays theirs
-    edited = {r["row_id"] for r in soma("sql", f"SELECT DISTINCT row_id FROM history WHERE tbl = 'shares' AND col = 'category' AND row_id IN ({qlist(s['id'] for s in shares_now)})")}
+    edited = {r["row_id"] for r in soma("sql", f"SELECT DISTINCT row_id FROM history WHERE tbl = 'shares' AND (col = 'category' OR (col = 'category_id' AND old IS NOT NULL)) AND row_id IN ({qlist(s['id'] for s in shares_now)})")}
     cur_shares = {s["id"]: s for s in shares_now}
     for s in p["shares"]:
         if s["id"] in edited:
@@ -570,7 +580,7 @@ def main():
     edge_ids = [e["id"] for e in p["edges"]]
     stored = {"shares": cur_shares, "overlay": overlays,
               "provenance": {e["id"]: e for i in range(0, len(edge_ids), 300) for e in soma("sql", f"SELECT * FROM provenance WHERE id IN ({qlist(edge_ids[i:i + 300])})")}}
-    w = diff(p, stored)
+    w = diff({**p, "shares": with_ids(p["shares"], cat_id), "overlays": with_ids(p["overlays"], cat_id)}, stored)
     mine_lines = [l for l in lines if l["type"] == "expense" and (set(l["payers"]) & me or set(l["splits"]) & me)]
     report = {"group": a.group, "lines": {"expense": sum(l["type"] == "expense" for l in lines), "transfer": sum(l["type"] == "transfer" for l in lines), "involving_me": len(mine_lines)},
               "shares": {"attached": sum(1 for s in p["shares"] if s.get("source")), "standalone": sum(1 for s in p["shares"] if not s.get("source")),
@@ -598,7 +608,7 @@ def main():
         soma("sql", f"UPDATE shares SET deleted_at = updated_at WHERE id IN ({qlist(s['id'] for s in stale)})")
     for oid in stale_parents:  # a parent the export no longer splits gets its category back
         cat = next(s["category"] for s in stale if f"{s['source']}:{s['source_id']}" == oid)
-        soma("sql", f'UPDATE overlay SET "group" = NULL, category = {q(cat)} WHERE id = {q(oid)} AND deleted_at IS NULL '
+        soma("sql", f'UPDATE overlay SET "group" = NULL, category_id = {q(cat_id.get(cat))} WHERE id = {q(oid)} AND deleted_at IS NULL '
                     f"AND NOT EXISTS (SELECT 1 FROM shares s WHERE s.source || ':' || s.source_id = {q(oid)} AND s.deleted_at IS NULL)")
     print(f"wrote {sum(len(v) for v in w.values())} rows, soft-deleted {len(stale)} stale shares, released {len(stale_parents)} parents", file=sys.stderr)
 

@@ -263,8 +263,8 @@ for currency in ("USD", "EUR"):
     def fake_soma(*args):
         calls.append(args)
         query = args[-1]
-        if "SELECT name, kind FROM categories" in query:
-            return [{"name": "Dining", "kind": "spending"}]
+        if "FROM categories" in query:
+            return [{"id": "dining", "name": "Dining", "kind": "spending", "parent_id": None}]
         if "SELECT * FROM shares WHERE" in query:
             return [{"id": existing_id, "group": "trip-1", "origin": "settleup", "source": None,
                      "source_id": None, "deleted_at": None, "category": "Dining"}]
@@ -299,3 +299,34 @@ su.load_families([
 assert su._plausible({"category": "Fast casual"}, [{"purpose": "dinner"}])
 assert su._plausible({"category": "Intercity rail"}, [{"purpose": "train"}])
 assert not su._plausible({"category": "Bikeshare"}, [{"purpose": "dinner"}])
+
+
+# Writes store category ids (categories.id), never names; reads map ids back to names.
+paid = export(line("Me", "30", "USD", "Me;F1", "15;15", "Dinner", "2030-04-22 21:00:00", "", "30"))
+writes = []
+
+
+def id_soma(*args):
+    query = str(args[-1])
+    if not query.lstrip().startswith("SELECT"):
+        writes.append(query)
+        return []
+    if "FROM categories" in query:
+        return [{"id": "dining", "name": "Dining", "kind": "spending", "parent_id": None},
+                {"id": "trip-settlement", "name": "Trip Settlement", "kind": "transfer", "parent_id": None}]
+    if "FROM txns WHERE date BETWEEN" in query and "amount < 0" in query:
+        return [txn("a", "2030-04-22", -30.0, "TAVERNA")]
+    return []
+
+
+with tempfile.TemporaryDirectory() as directory:
+    csv_path = Path(directory) / "group.csv"
+    csv_path.write_bytes(paid)
+    argv = ["settleup", str(csv_path), "--group", "trip-1", "--me", "Me", "--evidence", "retained-test"]
+    with patch.object(sys, "argv", argv), patch.object(su, "soma", id_soma), contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        su.main()
+share_writes = [w for w in writes if w.startswith("INSERT INTO shares")]
+assert share_writes and all('"category_id"' in w and "'dining'" in w for w in share_writes), share_writes
+assert not any('"category"' in w or "'Dining'" in w for w in writes), writes
+print("settleup: writes category ids")
