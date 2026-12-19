@@ -1,0 +1,83 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Import terminal Ben benefit activity from a retained capture, without custody rows.
+
+benefit-ingest --plan <id> --capture-key <retained-key> --agent <identity> < activity.json
+Input is the original transaction array. Allowances and payouts remain benefit
+facts; only settled card consumption can become expense/earned-income projections.
+"""
+import argparse
+import hashlib
+import json
+import re
+import runpy
+import sys
+from decimal import Decimal
+from datetime import datetime, timezone
+from pathlib import Path
+
+common=runpy.run_path(str(Path(__file__).with_name('ingest')))
+life,quote,sanitize=common['life'],common['sql_str'],common['sanitize_account_digits']
+KINDS={'APPROVED':'card_purchase','REFUND':'card_refund','ALLOWANCE':'allowance','REIMBURSEMENT':'reimbursement'}
+
+def build(plan,records,capture_key):
+    rows=[];seen=set()
+    for index,original in enumerate(records):
+        if original['transaction_status']['status']!='Complete':
+            continue # Only terminal facts enter the immutable table; attempts stay in the capture.
+        native=original['transaction_type']
+        if native not in KINDS:raise ValueError('Unknown settled benefit event type')
+        kind=KINDS[native];amount=Decimal(original['amount'])
+        if not amount.is_finite() or not amount or amount!=amount.quantize(Decimal('0.01')):
+            raise ValueError('Invalid benefit amount')
+        if (amount<0)!=(kind in ('card_purchase','reimbursement')):raise ValueError('Invalid benefit sign')
+        if not re.fullmatch(r'[A-Z]{3}',original['currency']):raise ValueError('Invalid benefit currency')
+        native_identity=[original['transaction_object_type'],original['transaction_object_id']]
+        if any(not isinstance(v,(str,int)) or isinstance(v,bool) or not str(v).strip() for v in native_identity):
+            raise ValueError('Missing native benefit identity')
+        identity=[plan,*map(str,native_identity)]
+        if any(not x for x in identity):raise ValueError('Missing native benefit identity')
+        rid='bt_'+hashlib.sha256(json.dumps(identity,separators=(',',':')).encode()).hexdigest()
+        if rid in seen:raise ValueError('Duplicate native benefit event')
+        seen.add(rid)
+        raw=sanitize(original)
+        # Expiring receipt URLs can contain bearer-equivalent access parameters.
+        raw['receipt_url']=None
+        rows.append({'id':rid,'plan_id':plan,'date':original['date'],'amount':float(amount),
+                     'currency':original['currency'],'kind':kind,'status':'settled',
+                     'name':original['description'],'raw':raw,'source_record_ref':capture_key+'#/transactions/'+str(index)})
+    for row,original in zip(rows,[r for r in records if r['transaction_status']['status']=='Complete']):
+        if original.get('timestamp'):
+            stamp=datetime.fromisoformat(original['timestamp'].replace('Z','+00:00'))
+            if stamp.utcoffset() is None:raise ValueError('Source timestamp has no timezone')
+            row['created_at']=stamp.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
+    return rows
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--plan',required=True);ap.add_argument('--capture-key',required=True)
+    ap.add_argument('--agent',required=True);ap.add_argument('--dry-run',action='store_true')
+    args=ap.parse_args();records=json.load(sys.stdin);rows=build(args.plan,records,args.capture_key)
+    ids=','.join(quote(r['id']) for r in rows)
+    existing={r['id']:r for r in json.loads(life('sql','SELECT * FROM benefit_transactions WHERE id IN ('+ids+')'))} if rows else {}
+    for row in rows:
+        old=existing.get(row['id'])
+        if old and (old['deleted_at'] is not None or any(old[k]!=row[k] for k in ('plan_id','date','amount','currency','kind','status'))):
+            raise ValueError('Existing benefit facts differ; inspect correction evidence before replay')
+    fresh=[r for r in rows if r['id'] not in existing]
+    edges=[{'id':'benefit-import:'+hashlib.sha256((r['source_record_ref']+r['id']).encode()).hexdigest(),
+            'from_kind':'takeout','from_ref':args.capture_key,'to_kind':'benefit_transactions','to_ref':r['id'],
+            'rel':'imported_from','field':None,'asserted_by':args.agent,
+            'detail':{'pointer':r['source_record_ref']}} for r in rows]
+    edge_ids=','.join(quote(e['id']) for e in edges)
+    known_edges={r['id'] for r in json.loads(life('sql','SELECT id FROM provenance WHERE id IN ('+edge_ids+')'))} if edges else set()
+    edges=[e for e in edges if e['id'] not in known_edges]
+    if not args.dry_run:
+        if fresh:life('insert','benefit_transactions',stdin=json.dumps(fresh))
+        if edges:life('insert','provenance',stdin=json.dumps(edges))
+    print(json.dumps({'terminal':len(rows),'new':len(fresh),'attempts_retained_only':len(records)-len(rows),'dry_run':args.dry_run}))
+
+if __name__=='__main__':main()

@@ -1,0 +1,1159 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["websockets"]
+# ///
+"""Log into a bank and leave a live session for the agent to work in.
+
+The credential never reaches the agent. This script reads it from 1Password,
+injects it straight into the page over CDP, and prints only a status line -
+so the calling agent drives an authenticated browser without ever holding a
+password. Selectors and 2FA flows come from the per-bank playbooks in
+the finance-review playbooks; when a bank redesigns, fix the FLOW here and the playbook
+together.
+
+    CDP_TARGET=<owned-target> login bofa --port 9223
+    CDP_TARGET=<owned-target> login bofa --port 9223 --status
+    login --list               # sources with an automated login
+
+
+Use the shared agent Chrome on the configured browser host, with a tab owned
+by this finance run. The target is mandatory with --port; selecting another
+session's first tab would risk navigating away from its work. Persistent
+browser state preserves device trust. Desktop-authenticated op-personal reads
+credentials without service-account fallback.
+
+2FA codes are read from the Messages database (Full Disk Access required);
+each flow pins the sender and the code pattern, so a code from another
+service can never be picked up by mistake.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import websockets
+
+if "__file__" in globals():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import finance_config  # noqa: E402
+
+CONFIG = finance_config.load()
+CHROME = CONFIG["chrome"]
+PROFILES = Path(CONFIG["profiles_dir"]).expanduser()
+
+
+# Sources with their own playbook; the rest share the points playbook.
+PLAYBOOKS = {"amazon", "bilt", "bofa", "coinbase", "etrade", "everbank", "fidelity", "uber", "us-bank", "venmo", "wells-fargo"}
+
+# Loyalty / stored-value sites share field discovery, with narrow overrides
+# for controls or input events that their current forms require.
+GENERIC = {
+    "coinbase": {"item": True,
+                 "url": "https://www.coinbase.com/transactions", "totp": True,
+                 "login_origin": "https://login.coinbase.com",
+                 "url_re": r"^https://www\.coinbase\.com/transactions(?:[/?#]|$)",
+                 "done_re": r"Transactions"},
+    "amazon":     {"item": True, "url": "https://www.amazon.com/ap/signin?openid.return_to=https%3A%2F%2Fwww.amazon.com%2Fgp%2Fcss%2Fhomepage.html&openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.assoc_handle=usflex&openid.mode=checkid_setup&openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0", "totp": True, "trusted_submit": True, "no_webauthn": True, "done_re": r"Your Orders|Sign Out"},
+    "uber":       {"item": True, "url": "https://riders.uber.com/trips", "no_webauthn": True, "open_after_user": ["Close", "Send code via SMS", "Next", "Login with password", "Next"], "sms_hint": "Uber", "done_re": r"\bActivity\b", "url_re": r"^https://riders\.uber\.com", "login_mail": {"from": "uber.com", "subject": r"New device sign-in"}},
+    "uber_wallet": {"item": True, "url": "https://wallet.uber.com/", "no_webauthn": True, "open_after_user": ["Close", "Send code via SMS", "Next", "Login with password", "Next"], "sms_hint": "Uber", "done_re": r"Uber balances|Payment Methods", "url_re": r"^https://wallet\.uber\.com", "login_mail": {"from": "uber.com", "subject": r"New device sign-in"}},
+    "jetblue":    {"item": True, "url": "https://trueblue.jetblue.com/", "passwordless": True, "email_code": "jetblue", "email_button": "Send me an email", "magic_link": {"marker": "Send me an email", "gmail_query": "from:jetblue.com newer_than:1h", "regex": r"https://[\w.]*jetblue\.com/[^\s\"<>]*(?:token|code|key)=[\w.\-]+", "confirm_text": "Continue", "done_text": "TrueBlue"}, "done_re": r"Sign out|Log out|My TrueBlue|Points balance"},
+    "american":   {"item": True, "url": "https://www.aa.com/loyalty/login", "keypress": True, "trusted_submit": True, "mfa_radio": "Text to", "send_button": "Send code", "sms_hint": "American", "done_re": r"Available award miles|Award miles balance", "shadow_text": True, "login_mail": {"from": "aa.com", "subject": r"login authentication request"}},
+    "delta":      {"item": True, "url": "https://www.delta.com/login/loginPage", "done_re": r"\d[\d,]* miles"},
+    "united":     {"item": True, "url": "https://www.united.com/en/us/account/sign-in", "open": "Sign in", "sms_hint": "United", "done_re": r"SIGN OUT|Sign out|Sign Out"},
+    "singapore":  {"item": True, "url": "https://www.singaporeair.com/en_UK/us/ppsclub-krisflyer/login/", "open_selector": "button[aria-label='Log in to access your account']", "open_ready": "!![...document.querySelectorAll('input[name=krisflyernumber]')].find(x=>x.offsetParent!==null)", "submit_selector": "button.dwc--SiaLogin__ButtonLogin", "done_selector": ".dwc--UserPanel__Panel", "trusted_submit": True, "sms_hint": "Singapore"},
+    "tap":        {"item": True, "url": "https://www.flytap.com/en-us", "open_selector": "[aria-label='Login']", "open_ready": "!!document.querySelector('#loginPassword')?.checkVisibility()", "done_re": r"Logout|Log out|Bonus Miles balance"},
+    "amtrak":     {"item": True, "url": "https://www.amtrak.com/guestrewards/account-overview", "open": "Guest Rewards", "open2": "Sign In", "trusted_submit": True, "mfa_radio": "Send Text", "send_button": "SEND VERIFICATION CODE", "sms_hint": "Amtrak", "code_submit": "#phoneVerificationControl_but_verify_code", "done_re": r"Sign Out|Points Balance|Available Points"},
+    "hyatt":      {"item": True, "url": "https://www.hyatt.com/en-US/member/sign-in/traditional", "open_before_pass": "SIGN IN WITH PASSWORD", "extra_fields": {"input[name=lastName]": "last name"}, "sms_hint": "Hyatt", "done_re": r"SIGN OUT|Sign Out|Current Points|Current point balance|World of Hyatt points"},
+    "hilton":     {"item": True, "url": "https://www.hilton.com/en/hilton-honors/login/", "done_re": r"Welcome back|Sign out|Total Points"},
+    "marriott":   {"item": True, "url": "https://www.marriott.com/sign-in.mi", "email_code": "marriott", "done_re": r"Sign Out|Points Balance"},
+    "chipotle":   {"item": True, "url": "https://www.chipotle.com/rewards", "open": "SIGN IN / JOIN", "sms_hint": "Chipotle", "code_submit_text": "Verify", "done_re": r"YOU['’]VE GOT\s+\d[\d,]*\s+POINTS|MY REWARDS"},
+    "qatar":      {"item": True, "url": "https://www.qatarairways.com/content/global/en/Privilege-Club/login.html", "mfa_radio": "SMS (+1", "send_button": "Submit", "sms_hint": "one-time pin", "done_re": r"Welcome Mr|Avios balance|Log out|Logout"},
+    "amc":        {"item": True, "url": "https://www.amctheatres.com/my-amc/rewards", "open": "Sign In", "done_re": r"Points Available|POINTS & REWARDS|Sign Out"},
+}
+
+CHAT_DB = Path.home() / "Library/Messages/chat.db"
+
+# What this run used, for the cleanup after it: sender handle -> chat rowid in
+# the chat.db the code came from, and Gmail message id -> subject.
+CONSUMED: dict[str, dict] = {"sms": {}, "mail": {}}
+# A login email that mentions any of these is a warning Alex must see: never touched.
+DENY_MAIL = re.compile(r"(?i)suspicious|fraud|unauthorized|locked|unusual|declined|dispute")
+
+# Per-bank login mechanics. Keep in step with the playbook for <source>.
+# item        - True when the source has a saved credential (sources.<source>.secret in config)
+# ready       - JS returning true once the login form is actually usable
+# fill        - [(selector, which credential)] in order
+# submit      - selector to click, or JS
+# overlays    - dismissed before typing; they silently swallow clicks
+# done        - JS returning true once logged in
+# twofa       - None, or the challenge flow
+# login_mail  - the site's own new-login email (sender domain + subject regex),
+#               archived after a fresh login; omit when no such email is known;
+#               subject_only = an anchored subject decides, body boilerplate ignored
+FLOWS: dict[str, dict] = {
+    "bofa": {
+        "item": True,
+        "url": "https://www.bankofamerica.com/",
+        "overlays": ["#onetrust-accept-btn-handler", "#engagementBannerCloseBtn"],
+        "ready": "!!document.querySelector('#oid')?.checkVisibility()",
+        # A narrow window collapses the homepage form above the viewport: it still
+        # passes checkVisibility() but cannot take focus.
+        "recover": "(()=>{const e=document.querySelector('#oid'); if(!e?.checkVisibility() || e.getBoundingClientRect().top < 0) location.href='https://secure.bankofamerica.com/auth/signon/';})()",
+        "fill": [("#oid", "username"), ("#pass", "password")],
+        "submit": "#secure-signin-submit",
+        "done": "document.body.innerText.includes('Accounts Overview') || (location.pathname.startsWith('/accounts-home/') && document.body.innerText.includes('Log out'))",
+        "twofa": {
+            # BofA challenges EVERY login - there is no device-trust bypass.
+            "always": True,
+            "wait": "!!document.querySelector('#authcodeTextReceive') || !!document.querySelector('#ahAuthcodeValidateOTP')",
+            "send": [
+                "(document.querySelector('#authcodeTextReceive')||{click(){}}).click()",
+                "(document.querySelector('#ah-authcode-select-continue-btn')||{click(){}}).click()",
+            ],
+            "code_sel": "#ahAuthcodeValidateOTP",
+            # The submit is blocked until a security preference is chosen, and
+            # the radio's id varies - match it by its label text.
+            "before_submit": """(() => {
+                const radios=[...document.querySelectorAll('input[type=radio]')];
+                const txt=(r)=>{let t='';if(r.id){const l=document.querySelector('label[for="'+r.id+'"]');if(l)t+=' '+l.textContent;}
+                  const p=r.closest('label');if(p)t+=' '+p.textContent;if(r.parentElement)t+=' '+r.parentElement.textContent;return t;};
+                for(const r of radios){if(/yes.{0,4}remember this device/i.test(txt(r))){r.click();return 'yes';}}
+                return 'no-radio';})()""",
+            "submit": "#ah-authcode-validate-continue-btn",
+            "regex": r"(?i)code(?:\s+is)?\D{0,6}(\d{6})",
+        },
+        # The body always says "suspicious" in boilerplate: only this exact subject
+        # is archived, and only the subject is checked for warning words.
+        "login_mail": {"from": "bankofamerica.com", "subject_only": True,
+                       "subject": r"^Security alert: Your User ID was used to log in from a new device at \d{1,2}:\d{2} [ap]\.m\. ET on [A-Z][a-z]{2} \d{1,2}$"},
+    },
+    "bilt": {
+        # No password: phone + SMS. On a new device Bilt also emails a magic
+        # link ("Check your inbox") - the magic_link block fetches it with gog
+        # and opens it in this profile. Sessions are long-lived afterwards.
+        "item": True,
+        "url": "https://www.bilt.com/login/phone",
+        "overlays": ["#onetrust-accept-btn-handler"],
+        "ready": "!!document.querySelector(\"input[name='phone']\")",
+        "fill": [("input[name='phone']", "default phone")],
+        "submit": "button[type='submit']",
+        # The nav is icons: "wallet" and "Log out" exist only as aria-labels.
+        "done": "!!document.querySelector('[aria-label=\"Log out\"]') && !/login/.test(location.pathname)",
+        "twofa": {
+            "always": True,
+            "wait": "!!document.querySelector(\"input[name='otp']\") || !!document.querySelector('input[autocomplete=\"one-time-code\"]')",
+            "send": [],
+            "code_sel_js": "document.querySelector(\"input[name='otp']\") ? \"input[name='otp']\" : 'input[autocomplete=\"one-time-code\"]'",
+            "submit_js": "(() => {const b=[...document.querySelectorAll('button')].find(b=>/verify|continue|submit|next/i.test(b.textContent)); if(b) b.click(); return true;})()",
+            "regex": r"(?i)verification code is:?\s*(\d{6})",
+        },
+        "magic_link": {
+            "marker": "Check your inbox",
+            "gmail_query": "from:bilt.com newer_than:1h",
+            "regex": r"https://www\.bilt\.com/login/email/magic(?:\?key=|#)[\w.\-]+",
+            "confirm_text": "Yes, it's me",
+            "done_text": "Confirmed",
+        },
+        "login_mail": {"from": "bilt.com", "subject": r"New login on your Bilt account|Bilt Verification Code|Your Bilt sign-in link"},
+    },
+    "us_bank": {
+        "item": True,
+        "url": "https://onlinebanking.usbank.com/auth/login/",
+        "overlays": ["#safaClose", "#onetrust-accept-btn-handler"],
+        "ready": "!!document.querySelector('#input_aw-personal-id')",
+        "fill": [("#input_aw-personal-id", "username"), ("#input_aw-password", "password")],
+        "submit": "#login-button-continue",
+        "done": "location.origin === 'https://onlinebanking.usbank.com' && location.pathname.startsWith('/digital/servicing/shellapp/') && /log out/i.test(document.body.innerText)",
+        "twofa": {
+            # Trusted profile may skip the challenge entirely.
+            "always": False,
+            "wait": "!!document.querySelector('#otp-cont-button') || !!document.querySelector('#input_idshield-input')",
+            "send": ["(document.querySelector('#otp-cont-button')||{click(){}}).click()"],
+            "code_sel": "#input_idshield-input",
+            "submit": "#otp-cont-button",  # same id sends AND submits
+            "regex": r"\b(\d{6})\b",
+        },
+    },
+    "everbank": {
+        "item": True,
+        "url": "https://secure.everbank.com/LCDDigitalOneConsumer/",
+        "overlays": ["#onetrust-accept-btn-handler", "button[aria-label='Close banner']"],
+        # Never route to #/Login - it renders transiently even when authed.
+        "ready": "!!document.querySelector(\"input[name='j_username_formWidget']\")",
+        "fill": [
+            ("input[name='j_username_formWidget']", "username"),
+            ("input[name='j_password_formWidget']", "password"),
+        ],
+        "submit": "button[type='submit']",
+        "done": "document.body.innerText.includes('Accounts')",
+        "twofa": {
+            "always": False,
+            "wait": "!!document.querySelector(\"input[aria-label='first digit pin']\") || !!document.querySelector('li.app-list-item .icon-mobile') || [...document.querySelectorAll('button,a,li,div,span,[role=button]')].some(e=>e.textContent.trim()==='Text me')",
+            "send": ["""(() => {const els=[...document.querySelectorAll('button,a,li,div,span,[role=button]')];
+                const t=document.querySelector('li.app-list-item .icon-mobile')?.closest('li') || els.reverse().find(e=>e.textContent.trim()==='Text me' && e.offsetParent!==null);
+                if(t){(t.closest('button,a,li,[role=button]')||t).click();return true;} return false;})()"""],
+            # Six single-digit inputs - the driver spreads the code across them.
+            "code_sel": "input[aria-label='first digit pin']",
+            "code_split": [
+                "input[aria-label='first digit pin']", "input[aria-label='second digit pin']",
+                "input[aria-label='third digit pin']", "input[aria-label='fourth digit pin']",
+                "input[aria-label='fifth digit pin']", "input[aria-label='sixth digit pin']",
+            ],
+            "submit_js": """(() => {const els=[...document.querySelectorAll('button,a,li,div,span,[role=button]')];
+                const t=document.querySelector('button[name=save][type=submit]') || els.reverse().find(e=>e.textContent.trim()==='Continue' && e.offsetParent!==null);
+                if(t){(t.closest('button,a,li,[role=button]')||t).click();return true;} return false;})()""",
+            "regex": r"passcode[:\s]*?(\d{6})",
+        },
+    },
+    "wells_fargo": {
+        "item": True,
+        "url": "https://www.wellsfargo.com/",
+        "overlays": ["#onetrust-accept-btn-handler", "button[title='Close']"],
+        "ready": "!!document.querySelector('#userid')",
+        "fill": [("#userid", "username"), ("#password", "password")],
+        "submit": "#btnSignon",
+        "done": "document.body.innerText.includes('Account Summary')",
+        "after_auth_ready": "document.body.innerText.includes(\"It's time to update your income\")",
+        "after_auth": "(() => {const b=[...document.querySelectorAll('button,a')].find(x=>x.innerText.trim()==='Remind me later');if(b){b.click();return true;}return false;})()",
+        "twofa": {
+            "always": False,
+            "wait": "document.body.innerText.includes('Verify Your Identity')",
+            # Modern push/SMS choices coexist with the older delivery list.
+            "send": [
+                "(() => {const b=document.querySelector('#buttonTryAnotherMethod'); if(b){b.click();return true;}return false;})()",
+                "(() => {const b=[...document.querySelectorAll('button')].find(x=>/^Text me a code/.test(x.innerText));if(b){b.click();return true;}return false;})()",
+                """(() => {const e=[...document.querySelectorAll('button,div,li')]
+                    .find(x=>x.offsetParent!==null && /\\d{4}/.test(x.textContent||'') &&
+                        ((x.tagName==='BUTTON' && /Mobile/.test(x.innerText)) ||
+                         (typeof x.className==='string' && x.className.includes('WFListItem'))));
+                    if(e){e.click();return true;}return false;})()""",
+            ],
+            # The code input has no stable id - find it and name it.
+            "code_sel_js": """(() => {const i=[...document.querySelectorAll('input')]
+                .find(x=>x.type==='text'||x.type==='tel'||x.getAttribute('inputmode'));
+                if(i){i.id=i.id||'wf_otp';return '#'+i.id;} return '';})()""",
+            "submit_js": """(() => {const b=[...document.querySelectorAll('button,input[type=submit]')]
+                .find(x=>/continue|verify|submit|done/i.test(x.textContent||x.value||''));
+                if(b){b.click();return true;} return false;})()""",
+            "regex": r"Advanced Access code\s+(\d{6})",
+        },
+    },
+    "etrade": {
+        "item": True,
+        "url": "https://us.etrade.com/etx/pxy/login",
+        "after_auth_ready": "location.pathname.endsWith('/contact-info-confirmation')",
+        "after_auth": "(() => {const b=[...document.querySelectorAll('button,a')].find(x=>x.innerText.trim()==='Remind me later');if(b){b.click();return true;}return false;})()",
+        "overlays": ["#onetrust-accept-btn-handler"],
+        "ready": "!!document.querySelector('#USER')",
+        "fill": [("#USER", "username"), ("#password", "password")],
+        "submit": "#mfaLogonButton",
+        "done": "location.href.includes('accountshome')",
+        "twofa": {
+            "always": False,
+            "wait": "!!document.querySelector('#sendOTPCodeBtn,#send-otp-btn,#verificationCode,#otp')",
+            "send": ["(document.querySelector('#sendOTPCodeBtn,#send-otp-btn')||{click(){}}).click()"],
+            "code_sel": "#verificationCode,#otp",
+            # Trusting the device is what buys 2FA-free logins next time.
+            "before_submit": "(document.querySelector('#saveDevice,#Yes')||{click(){}}).click()",
+            "submit_js": """(() => {const b=document.querySelector('#verify-otp-btn')||[...document.querySelectorAll('button,input[type=submit]')]
+                .find(x=>/submit/i.test(x.textContent||x.value||''));
+                if(b){b.click();return true;} return false;})()""",
+            "regex": r"(?i)verification code is\D{0,6}(\d{6})",
+        },
+    },
+    "fidelity": {
+        "item": True,
+        "url": "https://digital.fidelity.com/prgw/digital/login/full-page",
+        "overlays": [],
+        "ready": "!!document.querySelector('#dom-username-input')",
+        "fill": [("#dom-username-input", "username"), ("#dom-pswd-input", "password")],
+        "submit": "#dom-login-button",
+        "done": "location.href.includes('portfolio/summary')",
+        "twofa": {
+            "always": False,
+            "wait": "!!document.querySelector('#dom-channel-list-primary-button') || !!document.querySelector('#dom-otp-code-input') || !!document.querySelector('#dom-try-another-way-link')",
+            # Only escape to "try another way" when the delivery buttons are
+            # NOT showing - clicking it on the delivery screen navigates away.
+            "send": [
+                """(() => {if(document.querySelector('#dom-otp-code-input')) return 'code-showing';
+                    if(!document.querySelector('#dom-channel-list-primary-button')){
+                      const l=document.querySelector('#dom-try-another-way-link'); if(l){l.click(); return 'another-way';}}
+                    return 'delivery-showing';})()""",
+                "(document.querySelector('#dom-channel-list-primary-button')||{click(){}}).click()",
+            ],
+            "code_sel": "#dom-otp-code-input",
+            "before_submit": "(document.querySelector('#dom-trust-device-checkbox')||{click(){}}).click()",
+            "submit": "#dom-otp-code-submit-button",
+            "regex": r"(?i)code\s+is\D{0,3}(\d{6})",
+        },
+    },
+    "venmo": {
+        "item": True,
+        "url": "https://account.venmo.com/",
+        "overlays": [],
+        # Venmo is two-step: email, Next, then password. The profile remembers
+        # the email, so a later visit lands straight on the password step -
+        # skip_missing lets the email fill/Next be absent.
+        "ready": "!!document.querySelector('#email') || !!document.querySelector(\"input[name='login_password']\")",
+        "fill": [("#email", "username")],
+        "submit": "#btnNext",
+        "skip_missing": True,
+        "then_fill": [("input[name='login_password']", "password")],
+        # requestSubmit() on the React form does nothing; the real button is #btnLogin.
+        "then_submit_js": """(() => {const b=document.querySelector('#btnLogin'); if(!b) return false; b.click(); return true;})()""",
+        "done": "location.href.includes('account.venmo.com') && !location.href.includes('sign') && !document.querySelector('#email')",
+        "twofa": {
+            "always": False,
+            "wait": "/verify it|text you a code|send.{0,6}code|remember this device/i.test(document.body.innerText)",
+            "send": [
+                # Trust the device BEFORE submitting - this is what makes the
+                # session persist and skips 2FA next time.
+                "(document.querySelector('input[type=checkbox]')||{click(){}}).click()",
+                """(() => {const els=[...document.querySelectorAll('button,[role=button],input[type=submit],a')];
+                    for(const want of ['text me','text','send code','send','continue','next']){
+                      const b=els.find(e=>(e.textContent||e.value||'').toLowerCase().includes(want));
+                      if(b){b.click();return want;}} return 'none';})()""",
+            ],
+            "code_sel": "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[name*='otp' i], input[name='code'], input[type='tel']",
+            "submit_js": """(() => {const els=[...document.querySelectorAll('button,[role=button],input[type=submit]')];
+                for(const want of ['verify','submit','continue','next','confirm']){
+                  const b=els.find(e=>(e.textContent||e.value||'').toLowerCase().includes(want));
+                  if(b){b.click();return true;}} return false;})()""",
+            # Venmo's code comes from a PayPal shortcode, so don't pin a sender.
+            "sender": "%",
+            "regex": r"(?i)(?:venmo|paypal|verification|security|code)\D{0,80}?(\d{6})",
+        },
+        "blocked": "You have been blocked|couldn't load the security challenge",
+        # Body boilerplate always says "unauthorized"; "Sign-in attempt from new device" is a real alert.
+        "login_mail": {"from": "venmo.com", "subject_only": True, "subject": r"^New remembered device added to your account$"},
+    },
+}
+
+
+def op_read(source: str, field: str) -> str:
+    """Fetch a field straight into this process; never log the value."""
+    r = finance_config.credential(CONFIG, finance_config.source(CONFIG, source, "secret"), field)
+    if r.returncode != 0:
+        raise SystemExit(f"credential read failed for {field} ({source}): {r.stderr.strip()[:200]}")
+    return r.stdout.strip()
+
+
+def sms_code(sender: str, pattern: str, after: datetime, timeout_s: int = 150) -> str:
+    """Poll Messages for a fresh 2FA code from one sender.
+
+    Modern macOS stores the body in binary `attributedBody` with `text` NULL,
+    so both columns are read. `after` is stamped just before the code is
+    requested, which is what stops a stale code from a previous run matching.
+    """
+    remote = bool(os.environ.get("SMS_DB_HOST"))
+    if not remote and not CHAT_DB.exists():
+        raise SystemExit(f"no Messages database at {CHAT_DB} - is Full Disk Access granted?")
+    apple_ts = int((after - datetime(2001, 1, 1, tzinfo=timezone.utc)).total_seconds() * 1e9)
+    rx = re.compile(pattern)
+    deadline = time.time() + timeout_s
+    con = None if remote else sqlite3.connect(f"file:{CHAT_DB}?mode=ro", uri=True)
+    try:
+        while time.time() < deadline:
+            # the body usually lives in attributedBody (text NULL), so the sender/site
+            # hint is matched in Python on the decoded body, never with SQL LIKE
+            rows = _sms_rows(con, apple_ts)
+            if os.environ.get("LOGIN_DEBUG"):
+                print("debug: sms after", after.isoformat(timespec="seconds"), "rows", len(rows), [((h or "")[:12], (t or _decode_attributed(b))[:50]) for t, b, h, _ in rows[:3]], file=sys.stderr)
+            for text, blob, handle, chat_id in rows:
+                body = text or _decode_attributed(blob)
+                if not body:
+                    continue
+                if sender and sender != "%" and sender.lower() not in (body + " " + (handle or "")).lower():
+                    continue
+                if m := rx.search(body):
+                    if handle and chat_id is not None:
+                        CONSUMED["sms"][handle] = chat_id
+                    return next(g for g in m.groups() if g)
+            time.sleep(3)
+    finally:
+        if con is not None:
+            con.close()
+    raise SystemExit(f"no 2FA code from {sender or 'any sender'} within {timeout_s}s - the bank may be throttling; try again later")
+
+
+# Class names sit directly against the message body with no separator, so
+# these are stripped IN PLACE. Dropping whole printable runs that merely
+# start with boilerplate throws the message away with it.
+_NS_JUNK = re.compile(
+    r"streamtyped|NSMutableAttributedString|NSAttributedString|NSMutableString|"
+    r"NSDictionary|NSNumber|NSString|NSValue|NSObject|NSAttribute\w*|__kIM\w*"
+)
+
+
+def _sms_rows(con, apple_ts: int):
+    """Recent inbound messages. With SMS_DB_HOST set, read the same query from that
+    Mac over ssh - Messages syncs to the mini within seconds but can lag this laptop
+    by minutes, and a code is only good for five."""
+    q = ("SELECT m.text, m.attributedBody, h.id, cmj.chat_id FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID "
+         "LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID "
+         f"WHERE m.date > {apple_ts} AND m.is_from_me = 0 ORDER BY m.date DESC LIMIT 60")
+    host = os.environ.get("SMS_DB_HOST")
+    if not host:
+        return con.execute(q).fetchall()
+    remote = q.replace("m.attributedBody", "hex(m.attributedBody)").replace("m.text", "m.text")
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
+                        "sqlite3", "-json", "-readonly", "~/Library/Messages/chat.db", json.dumps(remote)],
+                       capture_output=True, text=True, check=False)
+    if r.returncode != 0 and os.environ.get("LOGIN_DEBUG"):
+        print("debug: remote sms query failed:", r.stderr.strip()[:200], file=sys.stderr)
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    out = []
+    for row in json.loads(r.stdout):
+        blob = bytes.fromhex(row.get("hex(m.attributedBody)") or "") if row.get("hex(m.attributedBody)") else None
+        out.append((row.get("text"), blob, row.get("id"), row.get("chat_id")))
+    return out
+
+
+def _decode_attributed(blob: bytes | None) -> str:
+    if not blob:
+        return ""
+    text = " ".join(r.decode("ascii", "ignore") for r in re.findall(rb"[\x20-\x7e]{4,}", blob))
+    return re.sub(r"\s+", " ", _NS_JUNK.sub(" ", text)).strip()
+
+
+def select_page(pages: list, target_id: str = "", url_hint: str = ""):
+    """Never fall back to somebody else's tab when a target was specified."""
+    return next((p for p in pages
+                 if (not target_id or p["id"] == target_id)
+                 and (not url_hint or url_hint in p.get("url", ""))), None)
+
+
+class Tab:
+    """Minimal CDP driver - just enough to fill a login form."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.n = 0
+
+    @classmethod
+    async def attach(cls, port: int, url_hint: str = "", target_id: str | None = None) -> Tab:
+        import urllib.request
+        for _ in range(40):
+            try:
+                targets = json.loads(
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2).read()
+                )
+                pages = [t for t in targets if t.get("type") == "page"]
+                page = select_page(pages, os.environ.get("CDP_TARGET", "") if target_id is None else target_id, url_hint)
+                if page:
+                    ws = await websockets.connect(page["webSocketDebuggerUrl"], max_size=None)
+                    return cls(ws)
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        raise SystemExit(f"could not attach to Chrome on port {port}")
+
+    async def send(self, method: str, **params):
+        self.n += 1
+        await self.ws.send(json.dumps({"id": self.n, "method": method, "params": params}))
+        while True:
+            msg = json.loads(await self.ws.recv())
+            if msg.get("id") == self.n:
+                if "error" in msg:
+                    raise SystemExit(f"CDP {method} failed: {msg['error']}")
+                return msg.get("result", {})
+
+    async def js(self, expr: str):
+        r = await self.send("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        return r.get("result", {}).get("value")
+
+    async def goto(self, url: str):
+        await self.send("Page.navigate", url=url)
+        await asyncio.sleep(3)
+
+    async def wait(self, expr: str, timeout_s: int = 45, what: str = "condition") -> bool:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                if await self.js(expr):
+                    return True
+            except SystemExit:
+                pass  # mid-navigation; retry
+            await asyncio.sleep(1)
+        return False
+
+    async def fill(self, selector: str, value: str, *, keypress: bool = False) -> bool:
+        """Type into a field with TRUSTED input (CDP Input.insertText).
+
+        Synthetic events are not enough everywhere: React accepts the
+        native-setter trick, but PayPal-family forms (Venmo's id.venmo.com)
+        drop the value on submit unless it arrived as real input. Trusted
+        insertText fires the genuine input events, so it works for both. The
+        value goes over the CDP channel as a parameter, never into a JS string.
+        Some shadow forms update validation only on individual key events.
+        """
+        await self.send("Page.bringToFront")
+        await self.send("Emulation.setFocusEmulationEnabled", enabled=True)
+        deep = ("const deep=(root,sel)=>{const out=[...root.querySelectorAll(sel)];"
+                " root.querySelectorAll('*').forEach(e=>{if(e.shadowRoot) out.push(...deep(e.shadowRoot,sel));}); return out;};")
+        focused = await self.js(
+            "((sel) => { %s const el = deep(document, sel)[0]; if (!el) return false;"
+            " el.focus(); if (el.select) el.select(); return true; })(%s)" % (deep, json.dumps(selector))
+        )
+        if not focused:
+            return False
+        if keypress:
+            for char in value:
+                await self.send("Input.dispatchKeyEvent", type="keyDown", key=char, text=char)
+                await self.send("Input.dispatchKeyEvent", type="keyUp", key=char)
+        else:
+            await self.send("Input.insertText", text=value)
+        # blur like a person would (Tab): sites that validate on blur (Hyatt, CVS) keep the
+        # submit disabled until a real focus change happens
+        for t in ("keyDown", "keyUp"):
+            await self.send("Input.dispatchKeyEvent", type=t, key="Tab", code="Tab", windowsVirtualKeyCode=9, nativeVirtualKeyCode=9)
+        # masked inputs (a tel field renders "(212) 555-0100") keep the digits but not the length
+        got = await self.js(
+            f"(() => {{ {deep} const el = deep(document, {json.dumps(selector)})[0];"
+            f" return el ? (el.type === 'tel' ? el.value.replace(/\\D/g, '') : el.value).length : -1; }})()"
+        )
+        want = len(re.sub(r"\D", "", value)) if await self.js(
+            f"(() => {{ {deep} return (deep(document, {json.dumps(selector)})[0]||{{}}).type === 'tel'; }})()") else len(value)
+        return got == want
+
+    async def mouse_click(self, selector: str) -> bool:
+        # Trusted input can be silently ignored by a hidden owned target.
+        await self.send("Page.bringToFront")
+        await self.send("Emulation.setFocusEmulationEnabled", enabled=True)
+        box = await self.js("(() => {const deep=(root,sel)=>{const out=[...root.querySelectorAll(sel)]; root.querySelectorAll('*').forEach(e=>{if(e.shadowRoot) out.push(...deep(e.shadowRoot,sel));}); return out;}; const e=deep(document,%s)[0]; if(!e) return null; const r=e.getBoundingClientRect(); return [r.x+r.width/2, r.y+r.height/2];})()" % json.dumps(selector))
+        if not box:
+            return False
+        x, y = box
+        await self.send("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+        for t, c in (("mousePressed", 1), ("mouseReleased", 1)):
+            await self.send("Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=c)
+        return True
+
+    async def press_enter(self):
+        for t in ("keyDown", "keyUp"):
+            await self.send("Input.dispatchKeyEvent", type=t, key="Enter", code="Enter", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13)
+
+    async def fill_code(self, selector: str, code: str) -> bool:
+        """One box or several: sites like United split the code into one input per digit."""
+        boxes = await self.js("(() => {const c=document.querySelector(%s); if(!c) return 0; const grp=[...(c.form||c.parentElement.parentElement).querySelectorAll('input')].filter(i=>i.offsetParent!==null && (i.maxLength===1 || /^(text|tel|number)$/.test(i.type))); return grp.length>=code_len && grp.every(i=>i.maxLength===1||grp.length===code_len) ? grp.length : 1;})()".replace("code_len", str(len(code))) % json.dumps(selector))
+        if boxes and boxes >= len(code):
+            sels = await self.js("(() => {const c=document.querySelector(%s); const grp=[...(c.form||c.parentElement.parentElement).querySelectorAll('input')].filter(i=>i.offsetParent!==null && (i.maxLength===1||/^(text|tel|number)$/.test(i.type))); return grp.map((i,n)=>{if(!i.id) i.id='g_box_'+n+'_'+Date.now(); return '#'+CSS.escape(i.id);});})()" % json.dumps(selector))
+            ok = True
+            for sel, ch in zip(sels, code):
+                ok = await self.fill(sel, ch) and ok
+            return ok
+        return await self.fill(selector, code)
+
+    async def click(self, selector: str):
+        await self.js(f"(document.querySelector({json.dumps(selector)})||{{click(){{}}}}).click()")
+
+
+def launch(source: str, port: int) -> None:
+    profile = PROFILES / source
+    profile.mkdir(parents=True, exist_ok=True)
+    if not Path(CHROME).exists():
+        raise SystemExit(f"Chrome not found at {CHROME}")
+    subprocess.Popen(
+        [CHROME, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+         "--no-first-run", "--no-default-browser-check", "--disable-features=Translate",
+         "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    time.sleep(4)
+
+
+NO_WEBAUTHN_JS = """(() => { const fail = () => Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'));
+  try { Object.defineProperty(navigator.credentials, 'get', {value: fail, configurable: true}); Object.defineProperty(navigator.credentials, 'create', {value: fail, configurable: true}); } catch (e) {}
+  if (window.PublicKeyCredential) { try { PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false); PublicKeyCredential.isConditionalMediationAvailable = () => Promise.resolve(false); } catch (e) {} } })()"""
+
+GENERIC_JS = {
+    # every finder walks open shadow roots too (aa.com, united.com render the form inside web components)
+    "_deep": """const deep=(root,sel)=>{const out=[...root.querySelectorAll(sel)]; root.querySelectorAll('*').forEach(e=>{if(e.shadowRoot) out.push(...deep(e.shadowRoot,sel));}); return out;};
+        const vis=e=>e.offsetParent!==null && !e.disabled && e.getClientRects().length>0; const tag=(e,p)=>{if(!e.id) e.id=p+'_'+Math.random().toString(36).slice(2,8); return '#'+CSS.escape(e.id);};
+        const desc=i=>((i.name||'')+' '+(i.id||'')+' '+(i.autocomplete||'')+' '+(i.placeholder||'')+' '+(i.getAttribute('aria-label')||''));""",
+    "user": """(() => {%s const ins=deep(document,'input').filter(vis).filter(i=>/^(text|email|tel)$/.test(i.type||'text'));
+        const u=ins.find(i=>/email|user|login|member|account|^id$|username|skymiles|aadvantage|mileage|number|phone/i.test(desc(i)))||ins[0]; return u?tag(u,'g_user'):'';})()""",
+    "pass": """(() => {%s const p=deep(document,'input[type=password]').filter(vis)[0]; return p?tag(p,'g_pass'):'';})()""",
+    "submit": """(() => {%s const field=deep(document,'input[type=password]').filter(vis)[0]||deep(document,'input').filter(vis).find(i=>/^(text|email|tel)$/.test(i.type||'text'));
+        const scope=(field&&(field.form||field.closest('form,[role=dialog],[role=form],section,main')))||document;
+        const pick=list=>list.find(b=>/^(sign ?in|log ?in|continue|next|submit|log on|verify|send code)$/i.test((b.innerText||b.value||'').trim()))||list.find(b=>/sign ?in|log ?in|continue|next|submit|verify/i.test((b.innerText||b.value||'')))||list.find(b=>b.type==='submit');
+        const BTN='button,input[type=submit],input[type=button],[role=button],adc-button,[class*="btn"],[class*="button"]';
+        let b=pick(deep(scope,BTN).filter(vis)); if(!b) b=pick(deep(document,BTN).filter(vis)); if(!b) return ''; if(!b.id) b.id='g_submit_'+Math.random().toString(36).slice(2,8); b.click(); return '#'+CSS.escape(b.id);})()""",
+    "code": """(() => {%s const c=deep(document,'input').filter(vis).find(i=>/one-time-code/.test(i.autocomplete||'')||/code|otp|passcode|verif|token|pin/i.test(desc(i))); return c?tag(c,'g_code'):'';})()""",
+    "click_text": """((t) => {%s const els=deep(document,'button,a,input[type=submit],input[type=button],[role=button],[role=link],label,span,div').filter(vis);
+        const txt=e=>(e.innerText||e.value||e.getAttribute('aria-label')||'').trim();
+        const e=els.reverse().find(e=>txt(e).toLowerCase()===t.toLowerCase())||els.find(e=>txt(e).toLowerCase().includes(t.toLowerCase())&&txt(e).length<40);
+        if(!e) return false; const t2=(e.closest('button,a,input,[role=button],label')||e); if(!t2.id) t2.id='g_open_'+Math.random().toString(36).slice(2,8); t2.click(); return '#'+CSS.escape(t2.id);})(%s)""",
+    "overlays": """(() => {%s const bs=deep(document,'button,a,[role=button]').filter(vis); let n=0; for(const b of bs){ if(/^(accept( all)?( cookies)?|i accept|agree|got it|ok|close|x)$/i.test((b.innerText||b.getAttribute('aria-label')||'').trim())){b.click(); n++;} } return n;})()""",
+    "done": """(() => {const t=document.body.innerText; return !document.querySelector('input[type=password]') && /sign ?out|log ?out|logout|my account|welcome|hello,|miles|points|balance|orders|trips|your account/i.test(t) && !/sign in to|log in to your|enter your password|what's your phone/i.test(t.slice(0,800));})()""",
+}
+for _k in ("user", "pass", "submit", "code", "overlays"):
+    GENERIC_JS[_k] = GENERIC_JS[_k] % GENERIC_JS["_deep"]
+
+
+def totp_code(source: str) -> str | None:
+    r = finance_config.credential(CONFIG, finance_config.source(CONFIG, source, "secret"), CONFIG["otp_field"])
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def email_code(sender_hint: str, after: datetime, timeout_s: int = 150) -> str | None:
+    """A code that arrives by email instead of SMS: newest message from the site since `after`, via gog (laptop only)."""
+    import base64
+    import html as _html
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        r = subprocess.run(["gog", "gmail", "search", f"from:{sender_hint} newer_than:10m", "--max", "3", "-j", "--gmail-no-send"], capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            return None
+        try:
+            threads = json.loads(r.stdout).get("threads") or []
+        except json.JSONDecodeError:
+            threads = []
+        for t in threads:
+            g = subprocess.run(["gog", "api", "call", "gmail", "v1", "users.threads.get", "--params",
+                                json.dumps({"userId": "me", "id": t["id"], "format": "full"}), "-j", "--gmail-no-send"],
+                               capture_output=True, text=True, check=False)
+            try:
+                msgs = json.loads(g.stdout).get("messages") or []
+            except json.JSONDecodeError:
+                msgs = []
+            def walk(p):
+                out = []
+                if (p.get("body") or {}).get("data"):
+                    out.append(base64.urlsafe_b64decode(p["body"]["data"] + "==").decode("utf8", "ignore"))
+                for c in p.get("parts") or []:
+                    out += walk(c)
+                return out
+            for m in sorted(msgs, key=lambda m: -int(m.get("internalDate") or 0)):
+                if int(m.get("internalDate") or 0) / 1000 < after.timestamp():
+                    continue
+                subject = next((h.get("value", "") for h in (m.get("payload") or {}).get("headers") or [] if h.get("name") == "Subject"), "")
+                body = subject + " " + _html.unescape(re.sub(r"<[^>]+>", " ", " ".join(walk(m.get("payload") or {}))))
+                # "code: 123456" and "123456 is your PIN code" (digits first) both count
+                if mm := re.search(r"(?i)(?:code|passcode|pin|verification)\D{0,40}?(\d{6})\b|\b(\d{6})\b\W{0,10}(?:\w+\W+){0,4}?(?:code|pin|passcode)", body):
+                    CONSUMED["mail"][m["id"]] = subject
+                    return mm.group(1) or mm.group(2)
+        time.sleep(8)
+    return None
+
+
+def done_js(cfg: dict) -> str:
+    if selector := cfg.get("done_selector"):
+        return f"!!document.querySelector({json.dumps(selector)})"
+    if cfg.get("done_re"):
+        url = f" && new RegExp({json.dumps(cfg['url_re'])}).test(location.href)" if cfg.get("url_re") else ""
+        text = "document.body.innerText"
+        if cfg.get("shadow_text"):  # signed-in header inside web components (aa.com): innerText never sees it
+            text = ("[document.body.innerText, ...(function walk(r){return [...r.querySelectorAll('*')]"
+                    ".flatMap(e=>e.shadowRoot?[e.shadowRoot.textContent, ...walk(e.shadowRoot)]:[]);})(document)].join(' ')")
+        return f"(new RegExp({json.dumps(cfg['done_re'])}).test({text}){url})"
+    return GENERIC_JS["done"]
+
+
+async def generic_login(source: str, cfg: dict, port: int) -> str:
+    tab = await Tab.attach(port)
+    if await tab.js(done_js(cfg)):
+        return "already logged in (session still live)"
+    # the cutoff is process start, with slack: a site that remembers the account
+    # (Chipotle) texts the code on the very first click, attaching to a remote Chrome
+    # can take a while, and forwarded texts carry the phone's own timestamp. The
+    # newest message is checked first, so a fresher code always wins over an older one.
+    if cfg.get("no_webauthn"):
+        # sites that try a passkey first (Uber, CVS) pop a native macOS sheet that
+        # blocks the page until a human cancels it - make the WebAuthn call fail at
+        # once instead, so the page falls back to its SMS/password path on its own
+        await tab.send("Page.enable")  # without it the on-new-document script never fires
+        await tab.send("Page.addScriptToEvaluateOnNewDocument", source=NO_WEBAUTHN_JS)
+        await tab.js(NO_WEBAUTHN_JS)
+    requested = STARTED_AT - timedelta(seconds=30)
+    if debug := bool(os.environ.get("LOGIN_DEBUG")):
+        print("debug: cutoff", requested.isoformat(timespec="seconds"), "attached at", datetime.now(timezone.utc).isoformat(timespec="seconds"), file=sys.stderr)
+    await tab.goto(cfg["url"])
+    await asyncio.sleep(6)
+    if not (cfg.get("open_ready") and await tab.js(cfg["open_ready"])):
+        await tab.js(GENERIC_JS["overlays"])
+    if opener := cfg.get("open_selector"):
+        ready = cfg.get("open_ready")
+        if not ready or not await tab.js(ready):
+            await tab.mouse_click(opener)
+            await asyncio.sleep(5)
+        if ready and not await tab.wait(ready, 30):
+            raise SystemExit(f"{source}: login panel did not open; no credentials submitted")
+    if opener := cfg.get("open"):  # a header "Sign in" that reveals the form
+        before = await tab.js("document.body.innerText.length")
+        osel = await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(opener)))
+        await asyncio.sleep(5)
+        if osel and await tab.js("document.body.innerText.length") == before:
+            await tab.mouse_click(osel); await asyncio.sleep(5)  # icon buttons often ignore synthetic clicks
+    if opener2 := cfg.get("open2"):
+        await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(opener2)))
+        await asyncio.sleep(5)
+    if before := cfg.get("open_before_pass"):
+        await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(before)))
+        await asyncio.sleep(3)
+    creds = {field: op_read(source, field) for field in ("username", "password")}
+    extra = {sel: op_read(source, label) for sel, label in (cfg.get("extra_fields") or {}).items()}
+    filled_user = filled_pass = False
+    debug = bool(os.environ.get("LOGIN_DEBUG"))
+    for _ in range(10):  # username-first, then password, possibly on separate screens
+        if debug:
+            print("debug:", await tab.js("location.href.slice(0,80)"), "user=", await tab.js(GENERIC_JS["user"]), "pass=", await tab.js(GENERIC_JS["pass"]), "code=", await tab.js(GENERIC_JS["code"]), file=sys.stderr)
+        if await tab.js(done_js(cfg)):
+            break
+        if cfg.get("login_origin") and await tab.js("location.origin") != cfg["login_origin"]:
+            await asyncio.sleep(1)
+            continue
+        if not filled_pass and (psel := await tab.js(GENERIC_JS["pass"])):
+            if not filled_user and (usel := await tab.js(GENERIC_JS["user"])):
+                filled_user = await tab.fill(usel, creds["username"], keypress=cfg.get("keypress", False))
+            filled_pass = await tab.fill(psel, creds["password"], keypress=cfg.get("keypress", False))
+            for sel, val in extra.items():
+                await tab.fill(sel, val)
+            before = await tab.js("location.href + '|' + document.body.innerText.length")
+            if bsel := cfg.get("submit_selector"):
+                await tab.mouse_click(bsel)
+            else:
+                bsel = await tab.js(GENERIC_JS["submit"])
+            await asyncio.sleep(6)
+            if cfg.get("trusted_submit") and not cfg.get("submit_selector") and bsel and await tab.js("location.href + '|' + document.body.innerText.length") == before:
+                await tab.mouse_click(bsel); await asyncio.sleep(6)
+            continue
+        if not filled_user and (usel := await tab.js(GENERIC_JS["user"])):
+            if radio := cfg.get("radio"):
+                await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(radio))); await asyncio.sleep(1)
+                usel = await tab.js(GENERIC_JS["user"]) or usel
+            filled_user = await tab.fill(usel, creds["username"], keypress=cfg.get("keypress", False))
+            before = await tab.js("location.href + '|' + document.body.innerText.length")
+            bsel = await tab.js(GENERIC_JS["submit"]); await asyncio.sleep(6)
+            if await tab.js("location.href + '|' + document.body.innerText.length") == before:
+                await tab.js("(() => {const deep=(root,sel)=>{const out=[...root.querySelectorAll(sel)]; root.querySelectorAll('*').forEach(e=>{if(e.shadowRoot) out.push(...deep(e.shadowRoot,sel));}); return out;}; deep(document,%s)[0]?.focus();})()" % json.dumps(usel)); await tab.press_enter(); await asyncio.sleep(6)
+            if bsel and await tab.js("location.href + '|' + document.body.innerText.length") == before:
+                await tab.mouse_click(bsel); await asyncio.sleep(6)
+            for after in ([cfg["open_after_user"]] if isinstance(cfg.get("open_after_user"), str) else cfg.get("open_after_user") or []):
+                await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(after))); await asyncio.sleep(4)
+            continue
+        if filled_user and (cfg.get("passwordless") or filled_pass) and await tab.js(GENERIC_JS["code"]):
+            break  # straight to the code step
+        await asyncio.sleep(3)
+    del creds, extra
+    if not (filled_user or filled_pass) and await tab.js(done_js(cfg)):
+        return "already logged in (landed straight on the account page)"
+    at_mfa = bool(await tab.js(GENERIC_JS["code"])) or (cfg.get("send_button") and await tab.js(
+        "(() => {%s return !!deep(document,'button,a,input,[role=button],adc-button,label,span,div').filter(vis).find(e=>((e.innerText||e.value||'')+'').trim().toLowerCase()===%s);})()"
+        % (GENERIC_JS["_deep"], json.dumps(cfg["send_button"].lower()))))
+    if not filled_pass and not (cfg.get("passwordless") and filled_user) and not at_mfa:
+        raise SystemExit(f"{source}: could not find the login form (user={filled_user}) - promote it to a real flow; Chrome is on port {port}")
+    if mfa := cfg.get("mfa_radio"):
+        await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(mfa))); await asyncio.sleep(1)
+    if btn := (cfg.get("send_button") or (cfg.get("email_button") if cfg.get("email_code") else None) or ("Send Code" if cfg.get("email_code") else None)):
+        await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(btn)))
+        await asyncio.sleep(6)
+    for _ in range(14):  # 2FA: authenticator TOTP from 1P, else SMS (any sender), else an emailed code
+        if await tab.js(done_js(cfg)):
+            return "logged in"
+        for after in ([cfg["open_after_user"]] if isinstance(cfg.get("open_after_user"), str) else cfg.get("open_after_user") or []):
+            if osel := await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(after))):
+                before = await tab.js("document.body.innerText.length")
+                await asyncio.sleep(4)  # the cutoff stays at process start: the text can land before this click returns
+                if await tab.js("document.body.innerText.length") == before:
+                    await tab.mouse_click(osel); await asyncio.sleep(4)  # the text click was ignored - a real click
+        if cfg.get("login_origin") and await tab.js("location.origin") != cfg["login_origin"]:
+            await asyncio.sleep(1)
+            continue
+        if csel := await tab.js(GENERIC_JS["code"]):
+            code = totp_code(source) if cfg.get("totp") else None
+            if not code and cfg.get("email_code"):
+                code = email_code(cfg["email_code"], requested)
+            if not code:
+                try:  # only a text that names this site counts - twelve logins run at once
+                    # Messages syncs to this Mac with a lag of a minute or more - wait long enough
+                    # "code: 123456" and "Use 55614 as your one-time pin" (Qatar) both count
+                    code = sms_code(cfg.get("sms_hint") or source, r"(?i)(?:code|passcode|pin|verification)\D{0,25}?(\d{4,8})\b|\b(\d{4,8})\b\W{0,10}(?:\w+\W+){0,4}?(?:code|pin|passcode)", requested, timeout_s=240)
+                except SystemExit:
+                    code = email_code(cfg.get("email_code") or source, requested, timeout_s=60)
+            if not code:
+                raise SystemExit(f"{source}: a code was requested but none arrived by authenticator, SMS or email")
+            await tab.js("(() => {const c=document.querySelector('input[name=rememberDevice],#auth-mfa-remember-device,input[type=checkbox][name*=remember i]'); if(c && !c.checked) c.click();})()")
+            await tab.fill_code(csel, code)
+            if cfg.get("code_submit") or cfg.get("code_submit_text"):
+                # Do not fall back to a resend button or an underlying login form.
+                bsel = cfg.get("code_submit")
+                if label := cfg.get("code_submit_text"):
+                    bsel = await tab.js("(() => {%s const b=deep(document,'button,[role=button]').filter(vis).find(e=>e.textContent.trim().toLowerCase()===%s); return b?tag(b,'g_verify'):'';})()"
+                                        % (GENERIC_JS["_deep"], json.dumps(label.lower())))
+                if not bsel or not await tab.mouse_click(bsel):
+                    raise SystemExit(f"{source}: verification submit control not found; leaving the challenge open")
+                await asyncio.sleep(8)
+                requested = datetime.now(timezone.utc)
+                continue
+            before = await tab.js("location.href + '|' + document.body.innerText.length")
+            bsel = await tab.js(GENERIC_JS["submit"]); await asyncio.sleep(8)
+            if await tab.js("location.href + '|' + document.body.innerText.length") == before:
+                # the synthetic click was ignored (Chipotle's VERIFY) - a real click, then Enter
+                if bsel:
+                    await tab.mouse_click(bsel)
+                else:
+                    await tab.press_enter()
+                await asyncio.sleep(8)
+            requested = datetime.now(timezone.utc)
+        await asyncio.sleep(4)
+    if (ml := cfg.get("magic_link")) and await tab.js(f"document.body.innerText.includes({json.dumps(ml['marker'])})"):
+        link = magic_link(ml)
+        if link:
+            await tab.goto(link); await asyncio.sleep(5)
+            await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(ml["confirm_text"])))
+    if await tab.wait(done_js(cfg), 30):
+        return "logged in"
+    raise SystemExit(f"{source}: login did not complete - Chrome is still open on port {port}, take a look")
+
+
+
+
+def port_for(source: str) -> int:
+    return finance_config.source(CONFIG, source, "port")  # fixed per source so a profile keeps its port
+
+
+def chrome_running(port: int) -> bool:
+    import urllib.request
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1).read()
+        return True
+    except Exception:
+        return False
+
+
+async def do_login(source: str, flow: dict, port: int) -> str:
+    tab = await Tab.attach(port)
+
+    if await tab.js(flow["done"]):
+        return "already logged in (session still live)"
+
+    if flow.get("after_auth_ready") and await tab.js(flow["after_auth_ready"]):
+        await tab.js(flow["after_auth"])
+        if await tab.wait(flow["done"], 90):
+            return "logged in"
+        raise SystemExit(f"{source}: authenticated prompt did not reach the dashboard")
+
+    tf = flow.get("twofa")
+    resuming = bool(tf and await tab.js(tf["wait"]))
+    if not resuming:
+        await tab.goto(flow["url"])
+        if flow.get("recover"):
+            await tab.js(flow["recover"])
+            await asyncio.sleep(2)
+
+        if not await tab.wait(flow["ready"], 40):
+            if await tab.js(flow["done"]):
+                return "already logged in (landed straight on the dashboard)"
+            raise SystemExit(f"{source}: login form never appeared - the site may have changed; check references/{source}.md")
+
+        for sel in flow.get("overlays", []):
+            await tab.click(sel)
+        await asyncio.sleep(1)
+
+        labels = {which for _, which in flow["fill"]} | {which for _, which in flow.get("then_fill", [])}
+        creds = {which: op_read(source, which) for which in labels}
+
+        if source == "bilt":
+            creds["default phone"] = creds["default phone"].removeprefix("+1")
+        skip = flow.get("skip_missing", False)
+        for sel, which in flow["fill"]:
+            if skip and not await tab.js(f"!!document.querySelector({json.dumps(sel)})"):
+                continue
+            if not await tab.fill(sel, creds[which]):
+                raise SystemExit(f"{source}: could not fill {sel} - selector stale?")
+        requested = STARTED_AT - timedelta(seconds=30)  # cutoff = process start: texts can predate the click that asked for them
+        if not (skip and not await tab.js(f"!!document.querySelector({json.dumps(flow['submit'])})")):
+            await tab.click(flow["submit"])
+            await asyncio.sleep(4)
+
+        # Two-step logins (Venmo) ask for the password on a second screen.
+        if flow.get("then_fill"):
+            sel0 = flow["then_fill"][0][0]
+            if not await tab.wait(f"!!document.querySelector({json.dumps(sel0)})", 30):
+                raise SystemExit(f"{source}: password step never appeared")
+            for sel, which in flow["then_fill"]:
+                if not await tab.fill(sel, creds[which]):
+                    raise SystemExit(f"{source}: could not fill {sel}")
+            requested = STARTED_AT - timedelta(seconds=30)  # cutoff = process start: texts can predate the click that asked for them
+            await tab.js(flow["then_submit_js"])
+            await asyncio.sleep(4)
+        del creds  # the secrets' whole lifetime ends here
+
+        if (blocked := flow.get("blocked")) and await tab.js(f"new RegExp({json.dumps(blocked)}).test(document.body.innerText)"):
+            raise SystemExit(f"{source}: blocked by the site's bot protection - this one needs a hand")
+
+    tf = flow.get("twofa")
+    if tf:
+        challenged = await tab.wait(tf["wait"], 45 if tf.get("always") else 20)
+        if challenged and not await tab.js(flow["done"]):
+            # An already-visible code belongs to the current challenge, not
+            # a new login. Do not request another SMS while resuming it.
+            requested = STARTED_AT - (timedelta(minutes=5) if resuming else timedelta(seconds=30))
+            code_sel = tf.get("code_sel")
+            if js := tf.get("code_sel_js"):
+                code_sel = await tab.js(js)
+            code_visible = bool(code_sel and await tab.js(
+                f"!!document.querySelector({json.dumps(code_sel)})"))
+            if not code_visible:
+                for step in tf["send"]:
+                    await tab.js(step)
+                    await asyncio.sleep(2)
+
+            code_sel = tf.get("code_sel")
+            if js := tf.get("code_sel_js"):
+                code_sel = await tab.js(js)
+            if not code_sel or not await tab.wait(
+                f"!!document.querySelector({json.dumps(code_sel)})", 45
+            ):
+                raise SystemExit(f"{source}: 2FA code field never appeared")
+
+            code = sms_code(tf.get("sender") or finance_config.source(CONFIG, source, "sms_sender"), tf["regex"], requested)
+
+            if split := tf.get("code_split"):
+                for sel, digit in zip(split, code):
+                    await tab.fill(sel, digit)
+            elif not await tab.fill(code_sel, code):
+                raise SystemExit(f"{source}: could not enter the 2FA code")
+
+            if before := tf.get("before_submit"):
+                await tab.js(before)
+                await asyncio.sleep(1)
+            if js := tf.get("submit_js"):
+                await tab.js(js)
+            else:
+                await tab.click(tf["submit"])
+
+    if ml := flow.get("magic_link"):
+        await asyncio.sleep(3)
+        if await tab.js(f"document.body.innerText.includes({json.dumps(ml['marker'])})"):
+            link = magic_link(ml)
+            if not link:
+                raise SystemExit(f"{source}: new-device email step - fetch the magic link with "
+                                 f"`gog gmail search '{ml['gmail_query']}'` and open it in the Chrome on port {port}")
+            # the login tab must stay put ("this screen will update automatically") -
+            # confirm the link in a second tab, then let the first one finish
+            r = await tab.send("Target.createTarget", url=link)
+            other = await Tab.attach(port, target_id=r["targetId"])
+            await asyncio.sleep(3)
+            await other.js("(() => {const b=[...document.querySelectorAll('button,a')].find(b=>/yes,? it.s me/i.test(b.textContent)); if(b) b.click(); return !!b;})()")
+            await other.wait(f"document.body.innerText.includes({json.dumps(ml['done_text'])})", 30)
+            if r.get("targetId"):
+                await tab.send("Target.closeTarget", targetId=r["targetId"])
+            await asyncio.sleep(4)
+
+    if after := flow.get("after_auth"):
+        await tab.wait(f"({flow['done']}) || ({flow['after_auth_ready']})", 90)
+        await tab.js(after)
+
+    if not await tab.wait(flow["done"], 90):
+        raise SystemExit(f"{source}: login did not complete - Chrome is still open on port {port}, take a look")
+    return "logged in"
+
+
+def magic_link(ml: dict) -> str | None:
+    """The new-device email: search Gmail (gog) for the link. Returns None when
+    the installed gog interface cannot obtain it, so the caller can hand off."""
+    import base64
+    import binascii
+    import html
+    import re as _re
+
+    def mime_text(value):
+        if not isinstance(value, dict):
+            return []
+        texts = []
+        if value.get("mimeType") in ("text/plain", "text/html"):
+            data = (value.get("body") or {}).get("data")
+            if data:
+                try:
+                    texts.append(base64.urlsafe_b64decode(data + "===").decode("utf8", "ignore"))
+                except (ValueError, binascii.Error):
+                    pass
+        for child in value.values():
+            for part in child if isinstance(child, list) else [child]:
+                if isinstance(part, dict):
+                    texts.extend(mime_text(part))
+        return texts
+
+    for _ in range(12):
+        r = subprocess.run(["gog", "gmail", "search", ml["gmail_query"], "--max", "3", "-j", "--gmail-no-send"],
+                           capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            return None
+        ids = _re.findall(r'"id"\s*:\s*"([0-9a-f]{12,})"', r.stdout)
+        for mid in ids:
+            g = subprocess.run(["gog", "gmail", "get", mid, "-j", "--gmail-no-send"], capture_output=True, text=True, check=False)
+            if g.returncode != 0:
+                continue
+            try:
+                doc = json.loads(g.stdout)
+            except json.JSONDecodeError:
+                doc = {}
+            text = " ".join([g.stdout, *mime_text(doc)])
+            if m := _re.search(ml["regex"], html.unescape(text.replace("\\u0026", "&"))):
+                message_id = (doc.get("message") or {}).get("id", mid) if isinstance(doc, dict) else mid
+                CONSUMED["mail"][message_id] = "sign-in link"
+                return m.group(0)
+        time.sleep(10)
+    return None
+
+
+STARTED_AT = datetime.now(timezone.utc)
+SMS_READ_FALLBACK = os.environ.get("SMS_READ_FALLBACK_HOST") or CONFIG["sms_read_fallback_host"] or None
+
+
+def _ok(cmd: list[str], host: str | None = None) -> bool:
+    """Run once (over ssh when host is set); an asleep or unreachable Mac is just a False."""
+    if host:
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, shlex.join(cmd)]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def mail_verdict(subject: str, body: str, allow: str, subject_only: bool = False) -> str | None:
+    """None if this is not the source's login email, else 'archive' or 'untouched' (a warning).
+
+    subject_only: the source's body always names fraud in boilerplate (BofA, Venmo), so an
+    exact, anchored confirmation subject decides and only the subject is checked for warnings."""
+    if not re.search(allow, subject.strip(), re.IGNORECASE):
+        return None
+    return "untouched" if DENY_MAIL.search(subject if subject_only else f"{subject} {body}") else "archive"
+
+
+def mark_sms_read() -> str | None:
+    """Mark the consumed code's chat read on the Mac whose chat.db it came from."""
+    if not CONSUMED["sms"]:
+        return None
+    host, where = os.environ.get("SMS_DB_HOST"), set()
+    for handle, chat_id in CONSUMED["sms"].items():
+        if _ok(["imsg", "read", "--chat-id", str(chat_id)], host):
+            where.add(host or "this Mac")
+        # chat ids are per-machine rowids, so the fallback Mac resolves the chat by handle
+        elif not host and _ok(["imsg", "read", "--to", handle], SMS_READ_FALLBACK):
+            where.add(SMS_READ_FALLBACK)
+        else:
+            return f"sms mark-read skipped (imsg read failed on {host or 'this Mac'}" + ("" if host else f" and {SMS_READ_FALLBACK}") + ")"
+    return "sms chat marked read on " + ", ".join(sorted(where))
+
+
+def tidy_mail(flow: dict, logged_in: bool) -> list[str]:
+    """Mark read + archive the code/link emails this run used and, after a fresh login,
+    the site's own login email. Archive = remove INBOX only; nothing is deleted."""
+    used, login, untouched, parts = list(CONSUMED["mail"]), [], [], []
+    lm = flow.get("login_mail")
+    if lm and logged_in:
+        time.sleep(30)  # ponytail: one delayed search; a notification slower than 30 s stays in the inbox
+        query = f"in:inbox from:{lm['from']} after:{int(STARTED_AT.timestamp()) - 60}"
+        r = subprocess.run(["gog", "gmail", "messages", "search", query, "--max", "10", "--include-body",
+                            "-j", "--no-input", "--gmail-no-send"], capture_output=True, text=True, check=False)
+        try:
+            found = json.loads(r.stdout).get("messages") or [] if r.returncode == 0 else None
+        except json.JSONDecodeError:
+            found = None
+        if found is None:
+            parts.append("login email search failed")
+        for m in found or []:
+            verdict = None if m["id"] in CONSUMED["mail"] else mail_verdict(m.get("subject", ""), m.get("body", ""), lm["subject"], lm.get("subject_only", False))
+            if verdict == "archive":
+                login.append(m["id"])
+            elif verdict == "untouched":
+                untouched.append(m.get("subject", ""))
+    ids = used + login
+    flags = ["--no-input", "--gmail-no-send"]
+    if ids and not (_ok(["gog", "gmail", "mark-read", *ids, *flags]) and _ok(["gog", "gmail", "archive", *ids, *flags])):
+        return parts + [f"archiving {len(ids)} email(s) failed"]
+    if used:
+        parts.append(f"{len(used)} code email{'s' * (len(used) != 1)} archived")
+    if lm and logged_in and found is not None:
+        parts.append(f"{len(login)} login email{'s' * (len(login) != 1)} archived")
+        parts.append(f"{len(untouched)} left untouched" + (": " + " | ".join(untouched) if untouched else ""))
+    return parts
+
+
+def cleanup(flow: dict, logged_in: bool) -> str:
+    parts = [p for p in (mark_sms_read(), *tidy_mail(flow, logged_in)) if p]
+    return "cleanup: " + ("; ".join(parts) if parts else "nothing to clean up")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("source", nargs="?", choices=sorted(set(FLOWS) | set(GENERIC)))
+    ap.add_argument("--status", action="store_true", help="report whether a live session exists, log nothing in")
+    ap.add_argument("--list", action="store_true", help="list sources this script can log into")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("CDP_PORT") or 0) or None,
+                    help="attach to a Chrome already listening on this port (the machine's shared "
+                         "agent Chrome, 9222 on the mini) instead of launching this source's own profile; "
+                         "env CDP_PORT")
+    ap.add_argument("--no-cleanup", action="store_true",
+                    help="leave the used 2FA text unread and the code/login emails in the inbox")
+    args = ap.parse_args()
+
+    if args.list or not args.source:
+        print("sources with an automated login:")
+        for s in sorted(set(FLOWS) | set(GENERIC)):
+            print(f"  {s:<14} port {CONFIG['sources'].get(s, {}).get('port', 'unset')}")
+        print("\nbilt uses phone + SMS, with an email confirmation on new devices")
+        return
+
+    source = args.source
+    if args.port and not os.environ.get("CDP_TARGET"):
+        raise SystemExit("Shared Chrome requires CDP_TARGET from chrome-control's cdp-group output.")
+    flow = FLOWS.get(source) or {**GENERIC[source], "generic": True}
+    if flow.get("generic"):
+        flow["done"] = done_js(flow)
+    port = args.port or port_for(source)
+
+    if args.status:
+        if not chrome_running(port):
+            print(json.dumps({"source": source, "chrome": False, "logged_in": False}))
+            return
+        live = asyncio.run(_status(flow, port))
+        print(json.dumps({"source": source, "chrome": True, "logged_in": live, "port": port}))
+        return
+
+    if not chrome_running(port):
+        if args.port:
+            raise SystemExit(f"{source}: no Chrome listening on 127.0.0.1:{port} - is the shared agent Chrome up?")
+        launch(source, port)
+    result = None
+    try:
+        result = asyncio.run(generic_login(source, flow, port) if flow.get("generic") else do_login(source, flow, port))
+    finally:
+        if not args.no_cleanup:
+            print(cleanup(flow, logged_in=result == "logged in"), file=sys.stderr)
+    reference = source.removesuffix("_wallet").replace("_", "-")
+    if reference not in PLAYBOOKS:
+        reference = "points"
+    print(json.dumps({
+        "source": source, "status": result, "port": port,
+        "profile": "shared" if args.port else str(PROFILES / source),
+        "next": f"drive it with CDP on 127.0.0.1:{port} (see references/{reference}.md)",
+    }, indent=2))
+
+
+async def _status(flow: dict, port: int) -> bool:
+    tab = await Tab.attach(port)
+    try:
+        return bool(await tab.js(flow["done"]))
+    except SystemExit:
+        return False
+
+
+if __name__ == "__main__":
+    main()

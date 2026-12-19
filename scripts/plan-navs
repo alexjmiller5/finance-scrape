@@ -1,0 +1,255 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Workplace plan fund NAVs from retained NetBenefits / Fidelity captures into soma.
+
+A plan fund has no public price series. Two captures carry dated NAVs
+(references/fidelity.md, "NetBenefits plan fund NAVs"):
+
+- the fund pages' price history (`fees-distributions`): 13 month-end closes,
+  each the NAV of the month's last NYSE trading day;
+- the activity history: `amtDetail.price` on every plan transaction, the trade
+  date's NAV (a unitized plan fund transacts only at its daily NAV).
+
+Both files must already be retained at their documented keys. This script
+validates every price (inside its month's published low-high, equal to the close
+on a month-end date, agreeing with net / units on whole-unit rows), creates a
+missing plan-fund instrument from the activity capture, and writes the
+`unit_price` observations with their provenance edges. Ids are deterministic,
+so a rerun writes nothing new.
+
+    plan-navs --account <account-id> --plan <plan-id> --run-date 2026-10-09 \\
+      --price-history netbenefits-price-history.json --activity activity-history.json [--dry-run]
+
+Prints a JSON report. A validation problem writes nothing and exits 1; a
+fund-date with two different transaction prices is skipped and reported.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import datetime as dt
+import hashlib
+import json
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# NYSE full-day closures; only a month's last weekday matters here.
+HOLIDAYS = {
+    "2025-09-01", "2025-11-27", "2025-12-25", "2026-01-01", "2026-01-19", "2026-02-16",
+    "2026-04-03", "2026-05-25", "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26",
+    "2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+}
+MONTHS = {m: i for i, m in enumerate(calendar.month_abbr) if m}
+UNITS_PRECISION_FLOOR = Decimal(1)  # units are rounded to 3 places
+PRICE_TOLERANCE = Decimal("0.003")
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def canon(lexeme: str) -> str:
+    d = Decimal(lexeme)
+    if not d.is_finite() or d < 0:
+        raise ValueError(f"not a price: {lexeme}")
+    return format(d.normalize(), "f")
+
+
+def instrument_id(account: str, plan: str, code: str, provider: str = "fidelity") -> str:
+    tuple_ = ["investment_instruments:v1", account, provider, None, None, "plan_fund_code", code]
+    return "ii_" + sha(json.dumps(tuple_, ensure_ascii=True, separators=(",", ":")).encode())
+
+
+OBS_KEYS = ("instrument_id", "metric", "exact_amount", "currency", "value_status", "missing_reason",
+            "price_kind", "source_date", "source_at", "time_basis", "captured_at", "capture_key")
+
+
+def observation_id(o: dict) -> str:
+    return "io_" + sha(json.dumps(["investment_observations:v1"] + [o[k] for k in OBS_KEYS], ensure_ascii=True).encode())
+
+
+def edge(key, to_kind, row, rel, field, cue, agent):
+    return {"id": "investment-evidence:" + sha(json.dumps([key, row, field, cue], ensure_ascii=True).encode()),
+            "from_kind": "takeout", "from_ref": key, "to_kind": to_kind, "to_ref": row, "rel": rel,
+            "field": field, "detail": {"cue": cue, "confidence": "high"}, "asserted_by": agent}
+
+
+def last_trading_day(year: int, month: int) -> str:
+    d = dt.date(year, month, calendar.monthrange(year, month)[1])
+    while d.weekday() >= 5 or d.isoformat() in HOLIDAYS:
+        d -= dt.timedelta(days=1)
+    return d.isoformat()
+
+
+def nav(instrument, amount, source_date, capture, label=None):
+    o = {"instrument_id": instrument, "metric": "unit_price", "exact_amount": amount, "currency": "USD",
+         "value_status": "reported", "missing_reason": None, "price_kind": "nav", "source_date": source_date,
+         "source_at": None, "time_basis": "nav_as_of", "captured_at": capture["doc"]["captured_at"],
+         "capture_key": capture["sha"]}
+    o["id"] = observation_id(o)
+    if label:
+        o["raw_time_label"] = label
+    return o
+
+
+def load(path: str | None, run_date: str, name: str):
+    if not path:
+        return None
+    b = Path(path).read_bytes()
+    h = sha(b)
+    return {"sha": h, "key": f"raw/finance/{run_date}/fidelity/{h[:16]}-{name}.json",
+            "doc": json.loads(b, parse_float=str, parse_int=str)}
+
+
+def build(account, plan, history, activity, existing_instruments, agent):
+    """Pure: captures -> (instruments, observations, edges, problems, skipped)."""
+    instruments, observations, edges, problems, skipped = [], [], [], [], []
+    monthly = {}
+
+    def add(o, base, capture, amount_ptr, date_ptr):
+        observations.append(o)
+        edges.extend([
+            edge(capture["key"], "investment_observations", o["id"], "imported_from", None, base, agent),
+            edge(capture["key"], "investment_observations", o["id"], "evidence_of", "exact_amount", base + amount_ptr, agent),
+            edge(capture["key"], "investment_observations", o["id"], "evidence_of", "source_date", base + date_ptr, agent),
+        ])
+
+    if history:
+        name = "netbenefits-price-history.json"
+        for r, resp in enumerate(history["doc"]["responses"]):
+            if "/fees-distributions" not in resp["source_url"]:
+                continue
+            if str(resp["status"]) != "200":
+                problems.append(f"{resp['source_url']}: HTTP {resp['status']}")
+                continue
+            code = resp["source_url"].split("/investments/")[1].split("/")[0]
+            body = json.loads(resp["body"], parse_float=str, parse_int=str)
+            pricing = (body.get("pricing") or {}).get("subjectAreaData") or {}
+            for slot, m in ((body.get("priceHistoryByMonth") or {}).get("subjectAreaData") or {}).items():
+                if not isinstance(m, dict):
+                    continue
+                mon, year = m["date"].replace(".", "").split()
+                y, mo = int(year), MONTHS[mon[:3]]
+                day = last_trading_day(y, mo)
+                close = canon(m["closeAmount"])
+                if pricing.get("asOfDate") == f"{day[5:7]}/{day[8:]}/{day[:4]}" and canon(pricing["monthEndPriceAmount"]) != close:
+                    problems.append(f"{code} {m['date']}: close {close} != month-end price {pricing['monthEndPriceAmount']}")
+                monthly[(code, day[:7])] = (Decimal(m["lowAmount"]), Decimal(m["highAmount"]), close, day)
+                base = f"{name}#/responses/{r}/body/priceHistoryByMonth/subjectAreaData/{slot}"
+                add(nav(instrument_id(account, plan, code), close, day, history, m["date"]), base, history,
+                    "/closeAmount", "/date")
+
+    labels = {}
+    if activity:
+        name = "activity-history.json"
+        by_day = {}
+        for r, resp in enumerate(activity["doc"]["responses"]):
+            body = json.loads(resp["body"], parse_float=str, parse_int=str)
+            if str(resp["status"]) != "200" or body.get("errors"):
+                problems.append(f"activity response {r}: HTTP {resp['status']} errors {body.get('errors')}")
+                continue
+            for i, t in enumerate(body["data"]["transactions"]):
+                if t["acctNum"] != plan:
+                    continue
+                fund = t["dcDetails"][0]["fundDetail"]
+                code = fund["fundCode"]
+                labels.setdefault(code, (r, i, fund["longName"]))
+                if t["catDetail"]["txnCatDesc"] == "realizedGainLoss" or "price" not in t["amtDetail"]:
+                    continue
+                day = dt.datetime.fromtimestamp(int(t["dateDetail"]["tradedDate"]), ZoneInfo("America/New_York")).date().isoformat()
+                price = canon(t["amtDetail"]["price"])
+                qty, net = Decimal(t["quantity"]), Decimal(t["amtDetail"]["net"])
+                if abs(qty) >= UNITS_PRECISION_FLOOR and abs(net / qty - Decimal(price)) / Decimal(price) > PRICE_TOLERANCE:
+                    problems.append(f"{code} {day}: net/units {net / qty:.4f} disagrees with price {price}")
+                by_day.setdefault((code, day), []).append((price, r, i))
+        for (code, day), seen in sorted(by_day.items()):
+            if len({p for p, _, _ in seen}) > 1:
+                skipped.append(f"{code} {day}: conflicting prices {sorted({p for p, _, _ in seen})}")
+                continue
+            price, r, i = seen[0]
+            if (code, day[:7]) in monthly:
+                low, high, close, month_end = monthly[(code, day[:7])]
+                if not low <= Decimal(price) <= high:
+                    problems.append(f"{code} {day}: {price} outside the month's {low}-{high}")
+                if day == month_end and price != close:
+                    problems.append(f"{code} {day}: {price} != month-end close {close}")
+            add(nav(instrument_id(account, plan, code), price, day, activity), f"{name}#/responses/{r}/body/data/transactions/{i}",
+                activity, "/amtDetail/price", "/dateDetail/tradedDate")
+        for code, (r, i, label) in labels.items():
+            iid = instrument_id(account, plan, code)
+            if iid in existing_instruments:
+                continue
+            instruments.append({"id": iid, "account_id": account, "provider_source": "fidelity",
+                                "provider_account_id": None, "provider_plan_id": None,
+                                "native_id_kind": "plan_fund_code", "native_security_id": code,
+                                "representation": "security", "native_label": label,
+                                "identity_observed_at": activity["doc"]["captured_at"]})
+            edges.append(edge(activity["key"], "investment_instruments", iid, "imported_from", None,
+                              f"{name}#/responses/{r}/body/data/transactions/{i}", agent))
+
+    # Observe only funds the plan held or already knows.
+    known = existing_instruments | {i["id"] for i in instruments}
+    observations = [o for o in observations if o["instrument_id"] in known]
+    live = {o["id"] for o in observations} | {i["id"] for i in instruments}
+    edges = [e for e in edges if e["to_ref"] in live]
+    return instruments, observations, edges, problems, skipped
+
+
+def soma(*args, stdin=None):
+    r = subprocess.run(["soma", *args], input=stdin, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"soma {args[0]} failed: {r.stderr.strip()[-500:]}")
+    return r.stdout
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--account", required=True, help="Soma accounts.id of the workplace plan")
+    ap.add_argument("--plan", required=True, help="Provider plan id (the activity acctNum)")
+    ap.add_argument("--run-date", required=True, help="Run date in the retained file keys")
+    ap.add_argument("--price-history")
+    ap.add_argument("--activity")
+    ap.add_argument("--agent", required=True, help="asserted_by, agent:<session id>")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    history = load(a.price_history, a.run_date, "netbenefits-price-history")
+    activity = load(a.activity, a.run_date, "activity-history")
+    existing = {r["id"] for r in json.loads(soma("sql", "SELECT id FROM investment_instruments WHERE deleted_at IS NULL AND account_id = '%s'" % a.account.replace("'", "''")))}
+    instruments, observations, edges, problems, skipped = build(a.account, a.plan, history, activity, existing, a.agent)
+    present = set()
+    for table, rows in (("investment_observations", observations), ("provenance", edges)):
+        ids = [r["id"] for r in rows]
+        for k in range(0, len(ids), 400):
+            q = "SELECT id FROM %s WHERE id IN (%s)" % (table, ",".join("'%s'" % i for i in ids[k:k + 400]))
+            present |= {r["id"] for r in json.loads(soma("sql", q))}
+    new = {name: [r for r in rows if r["id"] not in present] for name, rows in
+           (("instruments", instruments), ("observations", observations), ("provenance", edges))}
+    report = {"files": {c["key"]: c["sha"] for c in (history, activity) if c},
+              "new": {k: len(v) for k, v in new.items()}, "already_present": len(present),
+              "problems": problems, "skipped": skipped}
+    print(json.dumps(report, indent=1))
+    if problems:
+        return 1
+    if a.dry_run:
+        return 0
+    if new["instruments"]:
+        soma("insert", "investment_instruments", stdin=json.dumps(new["instruments"]))
+        soma("insert", "provenance", stdin=json.dumps([e for e in new["provenance"] if e["to_kind"] == "investment_instruments"]))
+    if new["observations"]:
+        soma("insert", "investment_observations", stdin=json.dumps(new["observations"]))
+    rest = [e for e in new["provenance"] if e["to_kind"] == "investment_observations"]
+    if rest:
+        soma("insert", "provenance", stdin=json.dumps(rest))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

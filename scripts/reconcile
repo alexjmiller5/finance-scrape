@@ -1,0 +1,198 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Prove a scrape is complete: derived balances must equal the bank's own.
+
+Balances in this estate are DERIVED (running sum of signed transactions),
+never stored - so a missing or mis-signed transaction is invisible until
+something checks. That something is this script: you type in the balances
+the bank displayed, it sums what we actually stored, and any disagreement
+means the scrape lost transactions. It also writes the scrape_runs row that
+feeds the dashboard's "data as of" line.
+
+    reconcile --source bofa --stated '{"bofa-checking": 1234.56, "bofa-travel-rewards": -567.89}'
+    reconcile --source venmo --stated @balances.json --rows-added 37 --started-at 2026-09-03T18:02:11.000Z
+
+Credit cards: state the balance as a NEGATIVE number (what you owe), which
+is what a running sum of purchases and payments produces. Exits non-zero on
+any drift over a cent so a failing reconcile can't be missed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+SOURCES = {
+    "amazon", "apple_cash", "uber",
+    "bofa", "bofa_investments", "wells_fargo", "us_bank", "everbank",
+    "venmo", "public", "coinbase", "etrade", "fidelity", "bilt", "td", "cash",
+}
+TOLERANCE = 0.01
+
+
+def life(*args: str, stdin: str | None = None) -> str:
+    r = subprocess.run(["soma", *args], input=stdin, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"soma {' '.join(args[:2])} failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def query(sql: str) -> list[dict]:
+    return json.loads(life("sql", sql) or "[]")
+
+
+def now_iso() -> str:
+    n = datetime.now(timezone.utc)
+    return n.strftime("%Y-%m-%dT%H:%M:%S.") + f"{n.microsecond // 1000:03d}Z"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--source", required=True, choices=sorted(SOURCES))
+    ap.add_argument("--account", action="append", default=None,
+                    help="Selected account ID; repeat for the frozen collection scope")
+    ap.add_argument(
+        "--stated", default=None,
+        help='JSON object {account_id: balance}, or @path to a JSON file',
+    )
+    ap.add_argument("--stated-units", default=None,
+                    help='JSON {account_id: {ticker: units}} - the positions page; for investment accounts')
+    ap.add_argument("--rows-added", type=int, default=None)
+    ap.add_argument("--started-at", default=None, help="ISO UTC ms; defaults to now")
+    ap.add_argument("--status", default=None, choices=["ok", "failed", "partial"],
+                    help="defaults to ok, or partial when some accounts drift")
+    ap.add_argument("--note", default=None)
+    ap.add_argument("--dry-run", action="store_true", help="report, write no scrape_runs row")
+    args = ap.parse_args()
+
+    if not args.stated and not args.stated_units:
+        sys.exit("give --stated (balances) or --stated-units (positions)")
+    stated_raw = args.stated or "{}"
+    if stated_raw.startswith("@"):
+        stated_raw = open(stated_raw[1:]).read()
+    stated = json.loads(stated_raw)
+    stated_units = json.loads(args.stated_units or "{}")
+    if not isinstance(stated, dict) or not isinstance(stated_units, dict) or not (stated or stated_units):
+        sys.exit("state at least one account's balance or positions")
+    for amounts in [stated, *stated_units.values()]:
+        if not isinstance(amounts, dict) or any(
+            type(v) not in (int, float) or not math.isfinite(v) for v in amounts.values()
+        ):
+            sys.exit("balances and positions must be finite JSON numbers")
+
+    checked = set(stated) | set(stated_units)
+    selected = set(args.account) if args.account is not None else checked
+    if any(not account or any(ord(c) < 32 or ord(c) == 127 for c in account)
+           for account in selected | checked):
+        sys.exit("account IDs must be nonempty and contain no control characters")
+    if not checked <= selected:
+        sys.exit("stated balances and positions include an out-of-selection account")
+
+    strict = args.source in {"coinbase", "public"}
+    if strict and (set(stated) != selected or set(stated_units) != selected):
+        sys.exit(f"{args.source.capitalize()} requires both USD cash and positions for every selected account")
+    digits = 12 if strict else 3
+    tolerance = 0 if strict else 0.0015
+    cash_tolerance = 0 if strict else TOLERANCE
+
+    def literals(accounts):
+        return ",".join("'" + account.replace("'", "''") + "'" for account in sorted(accounts))
+
+    table = f"txns_{args.source}"
+    accounts = {
+        r["id"]: r["name"]
+        for r in query(
+            f"SELECT id, name FROM accounts WHERE deleted_at IS NULL "
+            f"AND source = '{args.source}' AND id IN ({literals(selected)})"
+        )
+    }
+    if unknown := sorted(selected - accounts.keys()):
+        sys.exit(f"unknown account_id(s) for source {args.source}: {unknown}\n"
+                 f"known: {sorted(accounts)}")
+
+    # Venmo: a payment funded straight from a bank or card never touches the
+    # Venmo balance (the bank row is the money leaving), and a refunded payment
+    # never appears in the stories feed at all (only its refund does). Only
+    # balance-funded rows count; the funding
+    # side comes from venmo_statement_lines (the statement CSV, matched by txn_id).
+    funded = (" AND id NOT IN (SELECT txn_id FROM venmo_statement_lines WHERE txn_id IS NOT NULL AND deleted_at IS NULL"
+              " AND ((amount < 0 AND coalesce(funding_source, '') NOT IN ('', 'Venmo balance'))"
+              " OR type = 'Refunded transaction'))"  # the stories feed shows the refund but never the refunded payment: net zero
+              if args.source == "venmo" else "")
+    derived = {
+        r["account_id"]: round(float(r["balance"] or 0), 2)
+        for r in query(
+            f"SELECT account_id, SUM(amount) AS balance FROM {table} "
+            f"WHERE deleted_at IS NULL AND account_id IN ({literals(checked)}){funded} GROUP BY account_id"
+        )
+    }
+
+    derived_units: dict = {}
+    for r in query(f"SELECT account_id, ticker, SUM(qty) AS units FROM {table} "
+                   f"WHERE deleted_at IS NULL AND account_id IN ({literals(checked)}) "
+                   f"AND ticker IS NOT NULL GROUP BY account_id, ticker"):
+        derived_units.setdefault(r["account_id"], {})[r["ticker"]] = round(float(r["units"] or 0), digits)
+
+    rows, drifted = [], []
+    for acct in sorted(checked - set(derived)):
+        drifted.append(acct)
+        print(f"{acct}: missing transaction history; zero cannot be verified")
+    for acct, want in sorted(stated_units.items()):
+        have = derived_units.get(acct, {})
+        for ticker in sorted(set(want) | {t for t, u in have.items() if strict or abs(u) > 0.0005}):
+            d, s = have.get(ticker, 0.0), want.get(ticker)
+            diff = None if s is None else round(d - s, digits)
+            ok = diff is not None and abs(diff) <= tolerance
+            print(f"{acct:<20} {ticker:<8} derived {d:>12,.{digits}f} units   stated {'not stated' if s is None else f'{s:>12,.{digits}f}'}   {'OK' if ok else 'DRIFT'}")
+            if not ok:
+                drifted.append(f"{acct}:{ticker}")
+    for acct in sorted(stated):
+        d, s = derived.get(acct, 0.0), stated.get(acct)
+        diff = None if s is None else round(d - s, 2)
+        rows.append({
+            "account": acct, "name": accounts.get(acct, "?"),
+            "derived": d, "stated": s, "diff": diff,
+        })
+        if s is None or abs(diff) > cash_tolerance:
+            drifted.append(acct)
+
+    width = max((len(r["account"]) for r in rows), default=10)
+    for r in rows:
+        stated_s = "not stated" if r["stated"] is None else f"{r['stated']:>12,.2f}"
+        diff_s = "  ?" if r["diff"] is None else f"{r['diff']:>+10,.2f}"
+        flag = "  OK" if r["diff"] is not None and abs(r["diff"]) <= cash_tolerance else "  DRIFT"
+        print(f"{r['account']:<{width}}  derived {r['derived']:>12,.2f}   stated {stated_s}   diff {diff_s}{flag}")
+
+    reconciled = 0 if drifted else 1
+    status = args.status or ("ok" if reconciled else "partial")
+    if not args.dry_run:
+        run = {
+            "source": args.source,
+            "started_at": args.started_at or now_iso(),
+            "finished_at": now_iso(),
+            "status": status,
+            "rows_added": args.rows_added,
+            "stated_balances": json.dumps({**stated, **({"units": stated_units} if stated_units else {})}, separators=(",", ":")),
+            "derived_balances": json.dumps({**{a: derived[a] for a in stated if a in derived}, **({"units": {a: derived_units.get(a, {}) for a in stated_units}} if stated_units else {})}, separators=(",", ":")),
+            "reconciled": reconciled,
+            "notes": args.note,
+        }
+        life("insert", "scrape_runs", stdin=json.dumps([run]))
+
+    if drifted:
+        print(f"\nDRIFT on {len(drifted)} account(s): {', '.join(drifted)}")
+        print("Transactions are missing or mis-signed - do NOT categorize until this is 0.")
+        print("Check: date range scraped, pending rows, card payment legs, sign convention.")
+        sys.exit(1)
+    print(f"\nreconciled: all {len(checked)} requested account(s) match their stated checks")
+
+
+if __name__ == "__main__":
+    main()

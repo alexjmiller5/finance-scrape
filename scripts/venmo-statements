@@ -1,0 +1,122 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Read-only CSV preparation: venmo-statements --period YYYY-MM [--stories JSON] < export.csv.
+
+Stories is an array of native API stories. Output lines plus observed balances;
+no datastore writes, inferred openings, fuzzy matches or People changes.
+"""
+import argparse
+import csv
+import io
+import json
+import re
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+
+def money(value, required=False):
+    value = (value or "").strip()
+    if not value:
+        if required:
+            raise ValueError("missing source amount")
+        return None
+    value = value.replace("$", "").replace(",", "").replace(" ", "")
+    if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value):
+        raise ValueError("invalid source amount")
+    return Decimal(value)
+
+
+def instant(value):
+    if "T" not in value:
+        raise ValueError("source timestamp must include time")
+    d = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return d.replace(tzinfo=d.tzinfo or timezone.utc).astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def funding(value):
+    return re.sub(r"\s*(?:\*+|[xX]{3,}|•+)\s*\d{3,}\s*$", "", value or "").strip() or None
+
+
+def parse(text, period):
+    if not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", period):
+        raise ValueError("invalid statement period")
+    rows = list(csv.reader(io.StringIO(text)))
+    header = next((i for i, r in enumerate(rows) if {"ID", "Datetime", "Amount (total)"} <= set(r)), None)
+    if header is None:
+        raise ValueError("statement CSV header not found")
+    result = {"lines": [], "beginning_balance": None, "ending_balance": None}
+    seen = set()
+    for cells in rows[header + 1:]:
+        raw = dict(zip(rows[header], cells))
+        for source, dest in [("Beginning Balance", "beginning_balance"), ("Ending Balance", "ending_balance")]:
+            if amount := (raw.get(source) or "").strip():
+                value = float(money(amount, True))
+                if result[dest] is not None and result[dest] != value:
+                    raise ValueError("conflicting statement balances")
+                result[dest] = value
+        rid = (raw.get("ID") or "").strip()
+        if not rid:
+            if raw.get("Datetime"):
+                raise ValueError("activity timestamp without native statement ID")
+            continue
+        if rid in seen:
+            raise ValueError("duplicate native statement ID")
+        seen.add(rid)
+        raw["Funding Source"] = funding(raw.get("Funding Source")) or ""
+        raw["Destination"] = funding(raw.get("Destination")) or ""
+        result["lines"].append({"id": rid, "period": period, "datetime": instant(raw["Datetime"]),
+            "type": raw.get("Type"), "status": raw.get("Status"), "note": raw.get("Note"),
+            "from_name": raw.get("From"), "to_name": raw.get("To"),
+            "amount": float(money(raw.get("Amount (total)"), True)),
+            "amount_tip": None if money(raw.get("Amount (tip)")) is None else float(money(raw["Amount (tip)"])),
+            "amount_fee": None if money(raw.get("Amount (fee)")) is None else float(money(raw["Amount (fee)"])),
+            "funding_source": funding(raw.get("Funding Source")), "destination": funding(raw.get("Destination")),
+            "txn_id": None, "raw": {**raw, "origin": "venmo-statement-csv"}})
+    return result
+
+
+def match(lines, stories):
+    if len({r["id"] for r in lines}) != len(lines) or len({r["id"] for r in stories}) != len(stories):
+        raise ValueError("duplicate source identities")
+    candidates = []
+    for line in lines:
+        native = [r for r in stories if r.get("paymentId") == line["id"]]
+        found = []
+        for story in native or stories:
+            if story["type"] == "payment" and story.get("paymentId") not in (None, "", line["id"]):
+                continue
+            amount = money(story["amount"], True)
+            if story["type"] == "transfer":
+                amount = -abs(amount)
+            compatible = ((story["type"] == "payment" and line["type"] in {"Payment", "Charge"})
+                          or (story["type"] == "transfer" and line["type"] in {"Standard Transfer", "Instant Transfer"})
+                          or (story["type"] == "authorization" and line["type"] == "Merchant Transaction"))
+            agrees = compatible and amount == Decimal(str(line["amount"])) and instant(story["date"]) == line["datetime"]
+            if native and not agrees:
+                raise ValueError("native payment ID conflicts with statement facts")
+            if agrees:
+                found.append(story["id"])
+        candidates.append(found)
+    uses = Counter(rid for ids in candidates for rid in ids)
+    return [{**line, "txn_id": ids[0] if len(ids) == 1 and uses[ids[0]] == 1 else None}
+            for line, ids in zip(lines, candidates)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--period", required=True)
+    parser.add_argument("--stories", type=Path)
+    args = parser.parse_args()
+    result = parse(sys.stdin.read(), args.period)
+    result["lines"] = match(result["lines"], json.loads(args.stories.read_text())) if args.stories else result["lines"]
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

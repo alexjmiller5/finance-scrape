@@ -1,0 +1,75 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Close-out check: every ATM cash deposit on checking pairs with a cash leg.
+
+An ATM deposit moves wallet cash into checking, so it is an internal
+Transfer with two legs: the positive checking credit and a `txns_cash`
+outflow of the same amount, dated the deposit day or up to three days
+earlier (banks post the next business day). A deposit with no such leg is
+surfaced for the review as "cash deposit: source?" and is never auto-filed
+as income; one the owner already reviewed (overlay.reviewed_at) stays as he
+filed it. Reads the local `txns` view, so run it on a replica that has it.
+
+    cash-deposits        # prints unmatched deposits, exits 1 when any
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import date
+
+WINDOW_DAYS = 3
+
+DEPOSITS = """
+SELECT t.source, t.source_id, t.date, t.amount, t.name, t.category, o.reviewed_at
+FROM txns t
+JOIN accounts a ON a.id = t.account_id AND a.type = 'checking'
+LEFT JOIN overlay o ON o.source = t.source AND o.source_id = t.source_id AND o.deleted_at IS NULL
+WHERE t.amount > 0 AND upper(t.name) LIKE '%ATM%DEPOSIT%'
+ORDER BY t.date
+"""
+CASH_LEGS = "SELECT id, date, amount FROM txns_cash WHERE deleted_at IS NULL AND amount < 0"
+
+
+def query(sql: str) -> list[dict]:
+    r = subprocess.run(["soma", "sql", sql], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"soma sql failed: {r.stderr.strip()}")
+    return json.loads(r.stdout or "[]")
+
+
+def unmatched(deposits: list[dict], legs: list[dict]) -> list[dict]:
+    """Deposits left without a same-amount cash outflow; each leg pairs once, nearest date first."""
+    free = list(legs)
+    left = []
+    for d in deposits:
+        day = date.fromisoformat(d["date"])
+        fits = [
+            leg for leg in free
+            if round(-leg["amount"] * 100) == round(d["amount"] * 100)
+            and 0 <= (day - date.fromisoformat(leg["date"])).days <= WINDOW_DAYS
+        ]
+        if fits:
+            free.remove(max(fits, key=lambda leg: leg["date"]))
+        elif not d.get("reviewed_at"):
+            left.append(d)
+    return left
+
+
+def main() -> None:
+    left = unmatched(query(DEPOSITS), query(CASH_LEGS))
+    for d in left:
+        filed = f" (filed as {d['category']}, unreviewed)" if d.get("category") else ""
+        print(f"cash deposit: source? {d['source']}:{d['source_id']} {d['date']} {d['amount']:.2f} {d['name'].strip()}{filed}")
+    if left:
+        sys.exit(1)
+    print("cash deposits: every ATM deposit pairs with a txns_cash leg or was reviewed")
+
+
+if __name__ == "__main__":
+    main()

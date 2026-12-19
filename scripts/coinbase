@@ -1,0 +1,119 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Normalize Coinbase account CSVs for ingest. Fail closed on new activity types."""
+
+import argparse
+import csv
+import json
+from datetime import UTC, datetime
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+FIELDS = (
+    "ID",
+    "Timestamp",
+    "Transaction Type",
+    "Asset",
+    "Quantity Transacted",
+    "Price Currency",
+    "Price at Transaction",
+    "Subtotal",
+    "Total (inclusive of fees and/or spread)",
+    "Fees and/or Spread",
+)
+SIGNS = {"Send": -1, "Receive": 1, "Buy": 1, "Sell": -1, "Withdrawal": -1, "Deposit": 1}
+
+
+def number(value):
+    n = Decimal(value.replace("$", "").replace(",", ""))
+    if not n.is_finite():
+        raise ValueError("Nonfinite statement amount")
+    return n
+
+
+def parse(stream, account):
+    reader = csv.reader(stream)
+    header = next((r for r in reader if r[:2] == ["ID", "Timestamp"]), [])
+    if not set(FIELDS + ("Notes",)) <= set(header):
+        raise ValueError("Unexpected Coinbase statement header")
+    result = []
+    for values in reader:
+        if not values:
+            continue
+        data = dict(zip(header, values, strict=True))
+        kind, asset = data["Transaction Type"], data["Asset"]
+        qty = number(data["Quantity Transacted"])
+        cash = kind in ("Withdrawal", "Deposit")
+        if (
+            not data["ID"]
+            or not asset
+            or data["Price Currency"] != "USD"
+            or cash != (asset == "USD")
+            or qty * SIGNS.get(kind, 0) <= 0
+        ):
+            raise ValueError(
+                f"Check type, asset and direction at line {reader.line_num}"
+            )
+        stamp = datetime.strptime(data["Timestamp"], "%Y-%m-%d %H:%M:%S UTC").replace(
+            tzinfo=UTC
+        )
+        raw = {"origin": "coinbase-csv", **{k: data[k] for k in FIELDS}}
+        row = {
+            "id": data["ID"],
+            "account_id": account,
+            "name": f"{kind} {asset}",
+            "date": stamp.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "bank_category": kind,
+            "status": "Posted",
+            "amount": float(qty) if cash else 0,
+            "raw": raw,
+        }
+        result.append(row)
+        if not cash:
+            row.update(ticker=asset, qty=float(qty))
+        if kind in ("Buy", "Sell"):
+            total = abs(number(data[FIELDS[8]]))
+            if not total:
+                raise ValueError("Trade without proceeds or cost")
+            row.update(
+                pps=float(number(data["Price at Transaction"])),
+                amount=float(-total if kind == "Buy" else total),
+            )
+        if kind == "Buy":
+            notes = data["Notes"].lower()
+            if "using bank account" in notes or "using apple pay" in notes:
+                raw["funding"] = (
+                    "Apple Pay" if "using apple pay" in notes else "bank account"
+                )
+                result.append(
+                    {
+                        "id": row["id"] + ":funding",
+                        "account_id": account,
+                        "date": row["date"],
+                        "name": "External purchase funding",
+                        "bank_category": kind,
+                        "status": "Posted",
+                        "amount": float(total),
+                        "raw": {**raw, "leg": "external funding"},
+                    }
+                )
+            elif "using usd wallet" not in notes:
+                raise ValueError("Verify buy funding before import")
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--account", required=True)
+    parser.add_argument("files", nargs="+")
+    args = parser.parse_args()
+    rows = {}
+    for path in args.files:
+        with open(path, encoding="utf-8-sig", newline="") as stream:
+            for row in parse(stream, args.account):
+                if rows.setdefault(row["id"], row) != row:
+                    raise ValueError("Conflicting statement versions for one ID")
+    print(json.dumps(list(rows.values()), allow_nan=False))

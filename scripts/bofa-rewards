@@ -1,0 +1,300 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Extract BofA purchase rewards, or import from one retained HTML capture.
+
+Read rewards table HTML from stdin. --unit is the provider's native currency
+or points. Extraction accepts optional transaction JSON. --retained-key and
+--asserted-by preview an import against the stored BofA ledger and statements.
+Use --apply to append the previewed facts. Existing chains are preserved.
+"""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime
+from decimal import Decimal
+from html.parser import HTMLParser
+from pathlib import Path
+
+
+class Rows(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.cells = None
+        self.text = None
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if tag == "tr":
+            self.legacy = "trancDetail" in classes
+            self.visible = False
+            self.cells = []
+        elif tag == "td" and self.cells is not None:
+            self.visible |= "transaction-history-table__description" in classes
+            self.text = []
+        elif tag == "span" and self.text is not None and (self.hidden or "ada-hidden" in classes):
+            self.hidden += 1
+
+    def handle_data(self, text):
+        if self.text is not None and not self.hidden:
+            self.text.append(text)
+
+    def handle_endtag(self, tag):
+        if tag == "span" and self.hidden:
+            self.hidden -= 1
+        elif tag == "td" and self.cells is not None and self.text is not None:
+            self.cells.append(" ".join(" ".join(self.text).split()))
+            self.text = None
+        elif tag == "tr" and self.cells is not None:
+            if self.legacy or self.visible:
+                self.rows.append((self.legacy, self.cells))
+            self.cells = None
+
+
+def number(text):
+    text = text.strip().replace(",", "")
+    if not re.fullmatch(r"(?:-?\d+(?:\.\d+)?|\(\d+(?:\.\d+)?\))", text):
+        raise ValueError(f"Invalid reward number: {text!r}")
+    value = -Decimal(text[1:-1]) if text.startswith("(") else Decimal(text)
+    if value == 0:
+        return "0"
+    return format(value, "f").rstrip("0").rstrip(".") if "." in format(value, "f") else str(value)
+
+
+def parse(text):
+    parser = Rows()
+    parser.feed(text)
+    parser.close()
+    if parser.cells is not None and (parser.legacy or parser.visible):
+        raise ValueError("Incomplete BofA reward row")
+    result = []
+    for legacy, cells in parser.rows:
+        if legacy and len(cells) == 8:
+            _, date, posted, description, reward_type, status, amount, rewards = cells
+        elif not legacy and len(cells) == 7:
+            description, date, posted, status, amount, rewards, _ = cells
+            reward_type = None
+            if status in {"Redeemed", "Transferred", "Expiring", "Conversion", "Adjusted"}:
+                continue
+        else:
+            raise ValueError("Unexpected BofA reward cells")
+        states = {"Pending": "pending", "Earned": "posted", "Posted": "posted", "Redeemed": "posted"}
+        if status not in states:
+            raise ValueError(f"Unknown reward state: {status!r}")
+        credit = amount.endswith(" CR")
+        amount = amount.removesuffix(" CR").removeprefix("$")
+        purchase = Decimal(number(amount)) * (1 if credit else -1)
+        values = [number(v.replace("$", "")) for v in rewards.split()] if rewards else []
+        if len(values) not in (0, 1, 3):
+            raise ValueError("Expected total or total/base/bonus reward values")
+        if len(values) == 3 and Decimal(values[0]) != sum(Decimal(v) for v in values[1:]):
+            raise ValueError("Reward total disagrees with base plus bonus")
+        units = values[0] if values else None
+        result.append({"date": datetime.strptime(date, "%m/%d/%Y").date().isoformat(),
+                       "posted_date": datetime.strptime(posted, "%m/%d/%Y").date().isoformat(),
+                       "merchant": description.split(" BASE:")[0],
+                       "native_description": description, "native_type": reward_type,
+                       "state": states[status], "native_state": status,
+                       "purchase_amount": number(str(purchase)), "units_delta": units,
+                       "parts": values[1:],
+                       "kind": "redeem" if status == "Redeemed" or reward_type == "REDEMPTION"
+                       else "reversal" if units is not None and Decimal(units) < 0 else "earn"})
+    return result
+
+
+def link(rows, transactions, account):
+    def tokens(text):
+        return set(re.findall(r"[A-Z0-9]{3,}", text.upper()))
+
+    candidates = []
+    for row in rows:
+        matches = {t["id"] for t in transactions
+                   if t["account_id"] == account and t["date"] == row["date"]
+                   and t.get("posted_date") == row["posted_date"]
+                   and Decimal(str(t["amount"])) == Decimal(row["purchase_amount"])
+                   and tokens(t.get("payee") or t.get("name") or "") & tokens(row["merchant"])}
+        candidates.append(sorted(matches))
+    uses = Counter(candidate for matches in candidates for candidate in matches)
+    return [dict(row, candidates=matches,
+                 source_id=matches[0] if len(matches) == 1 and uses[matches[0]] == 1 else None)
+            for row, matches in zip(rows, candidates)]
+
+
+def compare_statements(rows, statements):
+    results = []
+    for statement in statements:
+        scoped = [r for r in rows if statement["period_start"] <= r["posted_date"]
+                  < statement["period_end_exclusive"] and r["kind"] in {"earn", "reversal"}]
+        counted = [Decimal(r["units_delta"]) for r in scoped
+                   if r["source_id"] and r["state"] == "posted" and r["units_delta"] is not None]
+        held = len(scoped) - len(counted)
+        expected = statement["units_delta"]
+        delta = Decimal(expected) - sum(counted) if counted and expected is not None else None
+        results.append({"statement_id": statement["id"], "statement_units": expected,
+                        "linked_posted_units": number(str(sum(counted))) if counted else None,
+                        "unexplained_units": number(str(delta)) if delta is not None else None,
+                        "held_rows": held, "reconciled": delta == 0 and not held})
+    return results
+
+
+def soma(*args, payload=None):
+    out = subprocess.run(["soma", *args], input=json.dumps(payload) if payload is not None else None,
+                         capture_output=True, text=True)
+    if out.returncode:
+        raise ValueError(f"soma {args[0]} failed: {out.stderr.strip()}")
+    return json.loads(out.stdout) if payload is None else None
+
+
+def literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def event_rows(row, component, key, observed, actor):
+    ref = "bofa:" + row["source_id"]
+    event_key = "fingerprint:bofa-purchase:" + digest(ref)
+    event_id = "re_" + digest(component, event_key)
+    event = {"id": event_id, "component_id": component, "event_key": event_key,
+             "kind": row["kind"], "state": row["state"], "event_date": row["date"],
+             "posted_date": row["posted_date"], "units_delta": row["units_delta"],
+             "observed_at": observed,
+             "details": {"schema_version": 1, "identity_method": "fingerprint",
+                         "native_state": row["native_state"], "native_type": row["native_type"],
+                         "native_description": row["native_description"], "transaction_ref": ref,
+                         "base_bonus": [{"kind": kind, "units": units}
+                                        for kind, units in zip(("base", "bonus"), row["parts"])]}}
+    edge = {"to_kind": "reward_events", "to_ref": event_id, "rel": "evidence_of",
+            "asserted_by": actor, "field": "units_delta", "detail": {"row": row["capture_row"]}}
+    evidence = dict(edge, id="rewards-evidence:" + digest(key, event_id), from_kind="takeout", from_ref=key)
+    link_edge = dict(edge, id="rewards-txn:" + digest(ref, event_id), from_kind="txn", from_ref=ref)
+    return event, evidence, link_edge
+
+
+def import_capture(raw, rows, account, unit, key, actor, apply):
+    prefix, separator, name = key.rpartition("/")
+    if (not separator or not prefix.startswith("raw/finance/") or
+            not name.startswith(hashlib.sha256(raw).hexdigest()[:16] + "-")):
+        raise ValueError("Retained finance object key must match capture SHA-256")
+    retained = next((f for f in soma("files", "list", prefix + "/") if f["key"] == key), None)
+    if retained is None or retained["size"] != len(raw):
+        raise ValueError("Capture is absent from the retained file listing or has a different size")
+    quoted_account = literal(account)
+    components = soma("sql", "SELECT c.id FROM reward_components c JOIN reward_programs p ON p.id=c.program_id "
+                      "JOIN accounts a ON a.id=p.account_id WHERE p.account_id=" + quoted_account +
+                      " AND a.source='bofa' AND a.deleted_at IS NULL AND p.deleted_at IS NULL "
+                      "AND c.deleted_at IS NULL AND c.role IN ('cash_reward','redeemable') AND c.unit=" + literal(unit))
+    if len(components) != 1:
+        raise ValueError("Expected one active BofA component with the captured native unit")
+    component = components[0]["id"]
+    if not rows:
+        return {"coverage": "missing", "new": 0, "linked": 0, "statement_comparisons": []}
+
+    start, end = min(r["posted_date"] for r in rows), max(r["posted_date"] for r in rows)
+    transactions = soma("sql", "SELECT id,account_id,date,posted_date,amount,payee,name FROM txns_bofa "
+                        "WHERE deleted_at IS NULL AND status='Posted' AND account_id=" + quoted_account +
+                        f" AND posted_date BETWEEN {literal(start)} AND {literal(end)}")
+    linked = link([dict(r, capture_row=i) for i, r in enumerate(rows, 1)], transactions, account)
+    events, evidence, transaction_edges = [], [], []
+    existing, conflicts = 0, set()
+    eligible = [r for r in linked if r["source_id"] and r["units_delta"] is not None
+                and r["kind"] in {"earn", "reversal"}]
+    candidates = [event_rows(r, component, key, retained["uploaded"], actor) for r in eligible]
+    keys = ",".join(literal(event["event_key"]) for event, _, _ in candidates)
+    refs = ",".join(literal(edge["from_ref"]) for _, _, edge in candidates)
+    by_key, by_ref = defaultdict(dict), defaultdict(dict)
+    if candidates:
+        prior = soma("sql", "SELECT e.id,e.event_key,e.state,e.units_delta,e.deleted_at,e.supersedes_id,p.from_ref,"
+                     "EXISTS(SELECT 1 FROM reward_events s WHERE s.supersedes_id=e.id) AS superseded "
+                     "FROM reward_events e LEFT JOIN provenance p ON p.to_ref=e.id AND p.to_kind='reward_events' "
+                     "AND p.from_kind='txn' AND p.rel='evidence_of' "
+                     f"WHERE e.component_id={literal(component)} AND (e.event_key IN ({keys}) OR p.from_ref IN ({refs}))")
+        for event in prior:
+            by_key[event["event_key"]][event["id"]] = event
+            by_ref[event["from_ref"]][event["id"]] = event
+    for event, source_edge, txn_edge in candidates:
+        previous = list((by_key[event["event_key"]] | by_ref[txn_edge["from_ref"]]).values())
+        if previous:
+            existing += 1
+            prior = previous[0]
+            same = (len(previous) == 1 and prior["state"] == event["state"]
+                    and prior["units_delta"] == event["units_delta"]
+                    and not any(prior[k] for k in ("deleted_at", "supersedes_id", "superseded")))
+            if same and prior["id"] == event["id"]:
+                transaction_edges.append(txn_edge)
+            if not same:
+                conflicts.add(txn_edge["from_ref"].removeprefix("bofa:"))
+            continue
+        events.append(event)
+        evidence.append(source_edge)
+        transaction_edges.append(txn_edge)
+
+    statements = soma("sql", "SELECT e.id,e.period_start,e.period_end_exclusive,e.units_delta "
+                      "FROM reward_events e WHERE e.component_id=" + literal(component) +
+                      " AND e.deleted_at IS NULL AND e.state='posted' AND e.period_start IS NOT NULL"
+                      f" AND e.period_start<={literal(end)} AND e.period_end_exclusive>{literal(start)}"
+                      " AND NOT EXISTS(SELECT 1 FROM reward_events s WHERE s.supersedes_id=e.id AND s.deleted_at IS NULL)")
+    if apply:
+        append_missing_edges(evidence)
+        if events:
+            soma("insert", "reward_events", payload=events)
+        append_missing_edges(transaction_edges)
+    compared = [dict(r, source_id=None) if r["source_id"] in conflicts else r for r in linked]
+    return {"account_id": account, "unit": unit, "coverage": "observed_rows",
+            "new": len(events), "existing": existing, "conflicts": len(conflicts),
+            "held": len(linked) - len(eligible), "linked": len(eligible),
+            "statement_comparisons": compare_statements(compared, statements)}
+
+
+def append_missing_edges(edges):
+    if not edges:
+        return
+    ids = ",".join(literal(p["id"]) for p in edges)
+    present = soma("sql", f"SELECT id,deleted_at FROM provenance WHERE id IN ({ids})")
+    if any(p["deleted_at"] for p in present):
+        raise ValueError("Previously removed reward evidence requires review")
+    have = {p["id"] for p in present}
+    new = [p for p in edges if p["id"] not in have]
+    if new:
+        soma("insert", "provenance", payload=new)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--account", required=True)
+    parser.add_argument("--unit", required=True, help="Native unit label observed on the provider page")
+    parser.add_argument("--transactions", type=Path)
+    parser.add_argument("--retained-key")
+    parser.add_argument("--asserted-by")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    if args.retained_key and (args.transactions or not args.asserted_by):
+        parser.error("--retained-key requires --asserted-by and uses the stored ledger")
+    if not args.retained_key and (args.apply or args.asserted_by):
+        parser.error("--apply and --asserted-by require --retained-key")
+    raw = sys.stdin.buffer.read()
+    rows = parse(raw.decode())
+    if args.retained_key:
+        result = import_capture(raw, rows, args.account, args.unit, args.retained_key,
+                                args.asserted_by, args.apply)
+    else:
+        transactions = json.loads(args.transactions.read_text()) if args.transactions else []
+        result = {"account_id": args.account, "unit": args.unit,
+                  "coverage": "observed_rows" if rows else "missing",
+                  "rows": link(rows, transactions, args.account)}
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

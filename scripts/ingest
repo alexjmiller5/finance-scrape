@@ -1,0 +1,360 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Idempotent transaction ingest into soma's txns_<source> tables.
+
+The soma catalog enforces the write contract; this script preflights each batch:
+it validates every record against the soma-map contract before anything
+lands, then inserts only ids that are new. Re-running a scrape is therefore
+free - the same transactions produce the same stable ids and are skipped.
+
+    scrape.py | ingest --source bofa
+    ingest --source venmo --dry-run < records.json
+
+Reads a JSON array of records on stdin. Prints a JSON summary and exits
+non-zero if any record was rejected (nothing is written in that case).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from decimal import Decimal
+
+SOURCES = {
+    "amazon", "apple_cash", "uber",
+    "bofa", "bofa_investments", "wells_fargo", "us_bank", "everbank",
+    "venmo", "public", "coinbase", "etrade", "fidelity", "bilt", "td", "cash",
+}
+REQUIRED = ("id", "account_id", "date", "amount", "name")
+# Columns the scrapers may write; anything else is a typo, not a new feature.
+ALLOWED = REQUIRED + (
+    "posted_date", "payee", "memo", "bank_category", "status", "synthetic",
+    "qty", "ticker", "pps", "rewards", "points", "raw", "scraped_at",
+)
+STATUSES = {"Pending", "Posted", "Released"}
+# The catalog permits status changes only. Later posting dates belong in
+# appended provenance, alongside the newly observed source record.
+MUTABLE = ("status",)
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+
+ACCOUNT_DIGIT_KEYS = {"last4", "cardlast4", "toaccountlast4", "accountnumber", "accountnum", "acctnum", "keyaccountnum", "keyacctno"}
+MASKED_DIGITS = re.compile(r"((?:[xX]{3,}|\*+|•+)\s*)\d{3,}")
+
+
+def sanitize_account_digits(value: object) -> object:
+    """Drop account-number fields and masked suffixes, preserving source facts."""
+    if isinstance(value, dict):
+        return {
+            key: None if re.sub(r"[^a-z0-9]", "", key.lower()) in ACCOUNT_DIGIT_KEYS
+            else sanitize_account_digits(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [sanitize_account_digits(item) for item in value]
+    if isinstance(value, str):
+        return MASKED_DIGITS.sub(r"\1[redacted]", value)
+    return value
+
+
+def life(*args: str, stdin: str | None = None) -> str:
+    r = subprocess.run(
+        ["soma", *args], input=stdin, capture_output=True, text=True
+    )
+    if r.returncode != 0:
+        sys.exit(f"soma {' '.join(args[:2])} failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def query(sql: str) -> list[dict]:
+    return json.loads(life("sql", sql) or "[]")
+
+
+def sql_str(v: str) -> str:
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def bank_uid(record: dict) -> str | None:
+    raw = record.get("raw")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    uid = raw.get("transactionUId") if isinstance(raw, dict) else None
+    return uid if isinstance(uid, str) and uid.strip() == uid and uid else None
+
+
+def bank_row_id(account: str, uid: str) -> str:
+    identity = json.dumps([account, uid], separators=(",", ":"), ensure_ascii=False)
+    return "us_bank:uid:" + hashlib.sha256(identity.encode()).hexdigest()
+
+
+def resolve_bank_ids(records: list[dict]) -> list[dict]:
+    """Resolve live U.S. Bank UUID drift before any mutation; never guess by amount."""
+    live = [r for r in records if not r.get("synthetic")]
+    if not live:
+        return records
+    if any(bank_uid(r) is None for r in live):
+        raise ValueError("U.S. Bank activity requires raw.transactionUId; session UUIDs are not stable")
+    uids = ",".join(sql_str(bank_uid(r)) for r in live)
+    accounts = ",".join(sql_str(r["account_id"]) for r in live)
+    claimed = [r["id"] for r in live] + [bank_row_id(r["account_id"], bank_uid(r)) for r in live]
+    ids = ",".join(sql_str(rid) for rid in claimed)
+    stored = query(
+        "SELECT id,account_id,date,amount,posted_date,status,raw,deleted_at FROM txns_us_bank "
+        f"WHERE (account_id IN ({accounts}) AND "
+        f"CASE WHEN json_valid(raw) THEN json_extract(raw,'$.transactionUId') END IN ({uids})) "
+        f"OR id IN ({ids})"
+    )
+    by_id = {r["id"]: r for r in stored}
+    by_uid = {}
+    for row in stored:
+        if uid := bank_uid(row):
+            by_uid.setdefault((row["account_id"], uid), []).append(row)
+    seen, result = set(), []
+    for rec in records:
+        if rec.get("synthetic"):
+            result.append(rec)
+            continue
+        uid = bank_uid(rec)
+        key = (rec["account_id"], uid)
+        if key in seen:
+            raise ValueError("duplicate U.S. Bank native identity within batch")
+        seen.add(key)
+        claim = by_id.get(rec["id"])
+        if claim and (claim["account_id"] != rec["account_id"] or bank_uid(claim) != uid):
+            raise ValueError("claimed U.S. Bank ID conflicts with its stored account/native identity")
+        matches = by_uid.get(key, [])
+        if len(matches) > 1:
+            raise ValueError("ambiguous stored U.S. Bank native identity, including retired rows")
+        if matches:
+            prior = matches[0]
+            if prior["deleted_at"] is not None:
+                raise ValueError("stored U.S. Bank native identity is retired")
+            if (Decimal(str(prior["amount"])) != Decimal(str(rec["amount"]))
+                    or prior["date"] != rec["date"]
+                    or (prior["posted_date"] != rec.get("posted_date")
+                        and not (prior["status"] == "Pending" and prior["posted_date"] is None))):
+                raise ValueError("U.S. Bank native identity has conflicting immutable amount/date facts")
+            rid = prior["id"]
+        else:
+            rid = bank_row_id(*key)
+            if rid in by_id:
+                raise ValueError("deterministic U.S. Bank ID conflicts with stored identity")
+        result.append({**rec, "id": rid})
+    if len({r["id"] for r in result}) != len(result):
+        raise ValueError("duplicate resolved U.S. Bank ledger IDs")
+    return result
+
+
+def external_apple_cash_payment(raw: object) -> bool:
+    """A completed payment wholly funded by a debit card has no wallet leg."""
+    if not isinstance(raw, dict):
+        return False
+    funding = raw.get("funding")
+    if not isinstance(funding, list) or len(funding) != 2:
+        return False
+    if not all(isinstance(f, dict) for f in funding):
+        return False
+    values = [raw.get("wallet_amount"), raw.get("payment_amount"),
+              funding[0].get("amount"), funding[1].get("amount")]
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+        return False
+    wallet, payment, wallet_funding, card_funding = values
+    return bool(
+        raw.get("transaction_id") and raw.get("kind") == "sent"
+        and raw.get("status_display") == "Completed"
+        and funding[0].get("source") == "Apple Cash"
+        and funding[1].get("source") not in (None, "", "Apple Cash")
+        and wallet == wallet_funding == 0 and payment > 0
+        and card_funding == payment
+    )
+
+
+def validate(records: list[dict], source: str, accounts: dict[str, str],
+             selected_accounts: set[str] | None = None) -> list[str]:
+    errors, seen = [], set()
+    for i, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            errors.append(f"[{i}]: not an object")
+            continue
+        where = f"[{i}] id={rec.get('id', '?')!r}"
+        for key in REQUIRED:
+            if rec.get(key) in (None, ""):
+                errors.append(f"{where}: missing required field {key!r}")
+        for key in rec:
+            if key not in ALLOWED:
+                errors.append(f"{where}: unknown column {key!r}")
+        rid = rec.get("id")
+        if not isinstance(rid, str) or not rid:
+            errors.append(f"{where}: id must be nonempty text")
+        elif rid in seen:
+            errors.append(f"{where}: duplicate id within this batch")
+        else:
+            seen.add(rid)
+
+        acct = rec.get("account_id")
+        if not isinstance(acct, str):
+            errors.append(f"{where}: account_id must be text")
+            acct = None
+        if selected_accounts is not None and acct not in selected_accounts:
+            errors.append(f"{where}: account_id is outside the selected account scope")
+        if acct and acct not in accounts:
+            errors.append(f"{where}: account_id {acct!r} not in the accounts table")
+        elif acct and accounts[acct] != source:
+            errors.append(
+                f"{where}: account {acct!r} belongs to source {accounts[acct]!r}, not {source!r}"
+            )
+        if (d := rec.get("date")) and not DATE_RE.match(str(d)):
+            errors.append(f"{where}: date {d!r} is not ISO YYYY-MM-DD")
+        if (d := rec.get("posted_date")) and not DATE_RE.match(str(d)):
+            errors.append(f"{where}: posted_date {d!r} is not ISO YYYY-MM-DD")
+        amount = rec.get("amount")
+        if amount is not None:
+            if not isinstance(amount, (int, float)) or isinstance(amount, bool):
+                errors.append(f"{where}: amount {amount!r} is not a number")
+            elif not math.isfinite(amount):
+                errors.append(f"{where}: amount must be finite")
+            elif amount == 0 and not rec.get("qty"):
+                if source != "apple_cash" or not external_apple_cash_payment(rec.get("raw")):
+                    errors.append(f"{where}: amount is 0 without shares or verified external Wallet funding")
+        if (s := rec.get("status")) not in (None, "") and s not in STATUSES:
+            errors.append(f"{where}: status {s!r} not in {sorted(STATUSES)}")
+        if (sy := rec.get("synthetic")) not in (None, 0, 1):
+            errors.append(f"{where}: synthetic {sy!r} must be 0 or 1")
+    return errors
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--source", required=True, choices=sorted(SOURCES))
+    ap.add_argument("--dry-run", action="store_true", help="validate + report, write nothing")
+    ap.add_argument("--account", action="append", help="explicit account selection; repeat for each account")
+    args = ap.parse_args()
+
+    raw = sys.stdin.read().strip()
+    if not raw:
+        sys.exit("no input on stdin (expected a JSON array of records)")
+    records = json.loads(raw)
+    if isinstance(records, dict):
+        records = [records]
+
+    table = f"txns_{args.source}"
+    accounts = {
+        r["id"]: r["source"]
+        for r in query("SELECT id, source FROM accounts WHERE deleted_at IS NULL")
+    }
+    selected = set(args.account) if args.account is not None else None
+    errors = validate(records, args.source, accounts, selected)
+    if selected is not None:
+        errors.extend("selected account is absent or belongs to another source: " + account
+                      for account in sorted(selected) if accounts.get(account) != args.source)
+    if errors:
+        print(json.dumps({"rejected": len(errors), "errors": errors[:40]}, indent=2))
+        sys.exit(1)
+
+    if args.source == "us_bank":
+        try:
+            records = resolve_bank_ids(records)
+        except ValueError as error:
+            print(json.dumps({"rejected": 1, "errors": [str(error)]}, indent=2))
+            sys.exit(1)
+
+    ids = ", ".join(sql_str(r["id"]) for r in records)
+    extra = ", date, amount, qty, ticker, raw" if args.source == "public" else ""
+    existing = {
+        r["id"]: r
+        for r in query(
+            f"SELECT id, account_id, status, posted_date, deleted_at, updated_at, hub_at{extra} "
+            f"FROM {table} WHERE id IN ({ids})"
+        )
+    }
+
+    # Preflight EVERY stored target before inserting or settling any row.
+    # The input account claim does not override the stored source identity.
+    errors = []
+    for rec in records:
+        prior = existing.get(rec["id"])
+        if prior is not None and prior["account_id"] != rec["account_id"]:
+            errors.append(f"id={rec['id']!r}: stored target account binding differs")
+        if prior is not None and prior["deleted_at"] is not None:
+            errors.append(f"id={rec['id']!r}: stored target is retired; source replay cannot restore it")
+        if args.source == "public":
+            if rec.get("status") != "Posted":
+                errors.append("Public history requires settled activity")
+            if prior and (any(prior.get(k) != rec.get(k) for k in ("date", "amount", "qty", "ticker"))
+                          or json.loads(prior.get("raw") or "null") != rec.get("raw")):
+                errors.append("Public transaction changed under a stable ID. Check the statement.")
+        if (args.source == "us_bank" and prior is not None and prior.get("status") in {"Posted", "Released"}
+                and rec.get("status") not in (None, "", prior["status"])):
+            errors.append(f"id={rec['id']!r}: terminal status cannot regress or change on source replay")
+    if errors:
+        print(json.dumps({"rejected": len(errors), "errors": errors[:40]}, indent=2))
+        sys.exit(1)
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{datetime.now().microsecond // 1000:03d}Z"
+    fresh, updates = [], []
+    for rec in records:
+        rec.setdefault("scraped_at", now)
+        for field in ("raw", "name", "payee", "memo", "bank_category"):
+            if field in rec:
+                value = rec[field]
+                if field == "raw" and isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except json.JSONDecodeError:
+                        pass
+                rec[field] = sanitize_account_digits(value)
+        if isinstance(rec.get("raw"), (dict, list)):
+            rec["raw"] = json.dumps(rec["raw"], separators=(",", ":"))
+        prior = existing.get(rec["id"])
+        if prior is None:
+            fresh.append(rec)
+            continue
+        # A settled transaction is immutable except for its settling.
+        changed = {k: rec[k] for k in MUTABLE if rec.get(k) and rec.get(k) != prior.get(k)}
+        if changed:
+            updates.append((rec["id"], rec["account_id"], prior, changed))
+
+    if not args.dry_run:
+        if fresh:
+            life("insert", table, stdin=json.dumps(fresh))
+        for rid, account_id, prior, changed in updates:
+            sets = ", ".join(f"{k} = {sql_str(v)}" for k, v in changed.items())
+            guard = " AND ".join(
+                f"{key} IS " + ("NULL" if prior[key] is None else sql_str(prior[key]))
+                for key in ("status", "updated_at", "hub_at")
+            )
+            result = query(
+                f"UPDATE {table} SET {sets} WHERE id = {sql_str(rid)} "
+                f"AND account_id = {sql_str(account_id)} AND deleted_at IS NULL "
+                f"AND {guard} RETURNING id"
+            )
+            if result != [{"id": rid}]:
+                sys.exit("conditional settlement conflict: no matching live source revision; "
+                         "earlier batch primitives may have committed. Read back exact source "
+                         "IDs before retrying; this invocation is not an atomic batch.")
+
+    print(json.dumps({
+        "source": args.source,
+        "table": table,
+        "new": len(fresh),
+        "settled": len(updates),
+        "unchanged": len(records) - len(fresh) - len(updates),
+        "dry_run": args.dry_run,
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    main()

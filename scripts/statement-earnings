@@ -1,0 +1,266 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["pdfplumber"]
+# ///
+"""Record the rewards a card statement says were earned in its period.
+
+    statement-earnings --account <accounts.id> --prefix <retained key prefix>
+                       <statement.pdf>... [--asserted-by agent:<id>] [--dry-run]
+
+Each PDF must be the retained original: its name is `<sha256[:16]>-<name>`
+and `<prefix><name of the file>` must exist in the file service (`soma files
+list`). The statement's own earned-this-period lines become ONE
+`reward_events` row per statement: kind `earn`, state `posted`, `units_delta`
+= the printed total (or the sum of the printed parts when the issuer prints
+no total), `period_start` / `period_end_exclusive` from the printed period,
+`event_date` = the closing date, the printed parts in `details.base_bonus`,
+plus an `evidence_of` provenance edge citing the page and verbatim lines.
+The component is the card's single non-qualifying reward component (the
+program whose `account_id` is the card).
+
+A statement that prints no period earnings (Wells Fargo prints only a
+rewards balance) yields no row and is reported with the reason. Balances,
+redemptions and "available" lines are never earnings. Rows already present
+are skipped, so reruns are idempotent. Statement-period totals are period
+earnings, never per-transaction earnings: no txn links are written.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+MONTHS = {m: i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July", "August",
+     "September", "October", "November", "December"], 1)}
+NUM = r"-?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+
+# Issuer earned-line labels -> base_bonus kind. Anything else in a summary
+# (redeemed, available, balance) is not an earning and is ignored.
+BOFA_LINES = {
+    "Base Cash Back Earned": "base",
+    "Category Bonus Earned": "bonus",
+    "Relationship Bonus Earned": "bonus",
+    "Other Bonus Earned": "bonus",
+    "BASE EARNED THIS MONTH": "base",
+    "Base Earned This Month": "base",
+    "BofA Rewards Bonus": "bonus",
+    "PREFERRED REWARDS BONUS": "bonus",
+    "OTHER BONUS THIS MONTH": "bonus",
+}
+
+
+def canonical(lexeme: str) -> str:
+    """Source lexeme -> canonical decimal text ('.33' -> '0.33', '2,345.60' -> '2345.6')."""
+    d = Decimal(lexeme.replace(",", "").replace("$", ""))
+    text = format(d, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+def _md(month: str, day: str, year: int) -> date:
+    return date(year, MONTHS[month], int(day))
+
+
+def parse(text: str) -> dict:
+    """Statement text -> {period_start, period_end_exclusive, closing, units, parts, cue, page}
+    or {reason} when the statement states no period earnings. Raises on a statement it
+    cannot read consistently."""
+    pages = re.split(r"^=== page (\d+) ===$", text, flags=re.M)
+    by_page = {int(pages[i]): pages[i + 1] for i in range(1, len(pages) - 1, 2)} or {1: text}
+
+    # U.S. Bank: "Open Date:12/18/2025 Closing Date:01/20/2026" and a rewards summary
+    # whose rows print "<label> $<this statement> $<year to date>" (cash) or points.
+    if m := re.search(r"Open Date:\s*(\d\d)/(\d\d)/(\d{4})\s+Closing Date:\s*(\d\d)/(\d\d)/(\d{4})", text):
+        start = date(int(m[3]), int(m[1]), int(m[2]))
+        closing = date(int(m[6]), int(m[4]), int(m[5]))
+        for page, body in by_page.items():
+            lines = body.splitlines()
+            head = next((i for i, line in enumerate(lines)
+                         if re.match(r"(Reward Dollars|Points) Earned Statement", line)), None)
+            if head is None:
+                continue
+            parts, total, cue = [], None, [lines[head]]
+            # Rows print "<label> <this statement> <year to date>"; a side column of
+            # redemption text interleaves, so non-row lines are skipped, not fatal.
+            for line in lines[head + 1:head + 20]:
+                row = re.match(rf"(.+?)\s+\$?({NUM})\s+\$?({NUM})(?:\s|$)", line)
+                if not row:
+                    continue
+                cue.append(line)
+                label, value = row[1].strip(), canonical(row[2])
+                if label == "Total Earned":
+                    total = value
+                    break
+                low = label.lower()
+                kind = "bonus" if "bonus" in low else "base" if label == "Cash Rewards" or "base" in low else "other"
+                parts.append({"kind": kind, "units": value, "native_label": label})
+            if total is None:
+                raise ValueError("U.S. Bank rewards summary has no Total Earned row")
+            if parts and sum(Decimal(p["units"]) for p in parts) != Decimal(total):
+                raise ValueError("U.S. Bank earned parts do not add up to Total Earned")
+            stated = re.search(r"Earned This Statement\s+\$?(" + NUM + ")", text)
+            if stated and canonical(stated[1]) != total:
+                raise ValueError("Earned This Statement disagrees with the rewards summary")
+            product = re.search(r"^(.+?®)\s+Cardmember Service", text, flags=re.M)
+            return {"period_start": start, "period_end_exclusive": closing + timedelta(days=1),
+                    "closing": closing, "units": total, "parts": parts, "page": page,
+                    "cue": "\n".join(cue), "product_label": product[1] if product else None}
+        return {"reason": "No rewards summary printed"}
+
+    # Wells Fargo prints a rewards balance as of a date, never earnings for the period.
+    if "Wells Fargo Rewards Summary" in text or re.search(r"Statement Period\s+to\s+\d\d/", text):
+        return {"reason": "Statement prints only a rewards balance, not period earnings"}
+    if re.search(r"Billing Cycle \d\d/\d\d/\d{4}", text) and "Reward Summary" not in text:
+        return {"reason": "Statement prints no rewards summary"}
+
+    # Bank of America: "April 6 - May 5, 2026" (start year implied) and "Your Reward Summary".
+    m = re.search(r"^([A-Z][a-z]+) (\d{1,2}) - ([A-Z][a-z]+) (\d{1,2}), (\d{4})$", text, flags=re.M)
+    if not m:
+        raise ValueError("Unrecognized statement: no period line")
+    closing = _md(m[3], m[4], int(m[5]))
+    start = _md(m[1], m[2], closing.year - (MONTHS[m[1]] > MONTHS[m[3]]))
+    stated = re.search(r"Statement Closing Date (\d\d)/(\d\d)/(\d{4})", text)
+    if stated and date(int(stated[3]), int(stated[1]), int(stated[2])) != closing:
+        raise ValueError("Period line disagrees with Statement Closing Date")
+    for page, body in by_page.items():
+        if "Reward Summary" not in body:
+            continue
+        lines = body.split("Reward Summary", 1)[1].splitlines()
+        parts, cue = [], []
+        for line in lines:
+            row = re.match(rf"({NUM}) (.+?)\s*$", line)
+            if row and row[2] in BOFA_LINES and row[1] not in ("", "-"):
+                parts.append({"kind": BOFA_LINES[row[2]], "units": canonical(row[1]),
+                              "native_label": row[2]})
+                cue.append(line)
+        if not parts:
+            return {"reason": "Reward summary prints no earned lines for the period"}
+        total = canonical(str(sum(Decimal(p["units"]) for p in parts)))
+        return {"period_start": start, "period_end_exclusive": closing + timedelta(days=1),
+                "closing": closing, "units": total, "parts": parts, "page": page,
+                "cue": "\n".join(cue), "product_label": None}
+    return {"reason": "No reward summary printed"}
+
+
+def sha(*parts) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def rows_for(parsed: dict, *, component_id: str, key: str, observed_at: str,
+             asserted_by: str) -> tuple[dict, dict]:
+    start, end = parsed["period_start"].isoformat(), parsed["period_end_exclusive"].isoformat()
+    event_key = f"document_record:statement-earned:{start}:{end}"
+    locator = f"page {parsed['page']}"
+    event_id = "re_" + sha(component_id, event_key, key, locator)
+    negative = parsed["units"].startswith("-")
+    event = {
+        "id": event_id,
+        "component_id": component_id,
+        "event_key": event_key,
+        # A period whose returns outweigh its purchases nets negative: an adjustment, not an earning.
+        "kind": "adjust" if negative else "earn",
+        "state": "posted",
+        "event_date": parsed["closing"].isoformat(),
+        "occurred_at": None,
+        "posted_date": None,
+        "units_delta": parsed["units"],
+        "observed_at": observed_at,
+        "period_start": start,
+        "period_end_exclusive": end,
+        "details": {
+            "schema_version": 1, "native_id": None, "identity_method": "document_record",
+            "source_timezone": None, "product_label": parsed["product_label"],
+            "product_effective_date": None, "base_bonus": parsed["parts"],
+            "reverses_event_id": None, "receipt": None,
+            "native_identity": {"statement_closing_date": parsed["closing"].isoformat(),
+                                "period": f"{start}..{end}", "locator": locator},
+            "native_unit_delta": parsed["units"], "timestamp_precision": "date",
+        },
+        "supersedes_id": None,
+    }
+    edge = {
+        "id": "rewards-evidence:" + sha(key, "reward_events", event_id, "evidence_of", "units_delta"),
+        "from_kind": "takeout", "from_ref": key,
+        "to_kind": "reward_events", "to_ref": event_id,
+        "field": "units_delta", "rel": "evidence_of",
+        "detail": {"cue": f"{locator}: {parsed['cue']}", "confidence": "high", "created_row": 1},
+        "asserted_by": asserted_by,
+    }
+    return event, edge
+
+
+def soma(*args: str, stdin: str | None = None) -> str:
+    out = subprocess.run(["soma", *args], input=stdin, capture_output=True, text=True)
+    if out.returncode:
+        sys.exit(f"soma {args[0]} failed: {out.stderr.strip()}")
+    return out.stdout
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pdfs", nargs="+", type=Path)
+    ap.add_argument("--account", required=True)
+    ap.add_argument("--prefix", required=True, help="retained key prefix ending in /")
+    ap.add_argument("--asserted-by", required=True)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    if not a.prefix.endswith("/"):
+        sys.exit("--prefix must end in /")
+
+    q = json.loads(soma("sql", (
+        "SELECT c.id FROM reward_components c JOIN reward_programs p ON p.id = c.program_id "
+        "WHERE p.account_id = '{0}' AND p.deleted_at IS NULL AND c.deleted_at IS NULL "
+        "AND c.role <> 'qualifying'").format(a.account.replace("'", "''"))))
+    if len(q) != 1:
+        sys.exit(f"{a.account}: expected one reward component, found {len(q)}")
+    component_id = q[0]["id"]
+    retained = {f["key"]: f for f in json.loads(soma("files", "list", a.prefix))}
+
+    import pdfplumber
+    events, edges, report = [], [], []
+    for pdf in a.pdfs:
+        key = a.prefix + pdf.name
+        digest = hashlib.sha256(pdf.read_bytes()).hexdigest()[:16]
+        if not pdf.name.startswith(digest + "-"):
+            sys.exit(f"{pdf.name}: content hash {digest} does not match the retained name")
+        if key not in retained:
+            sys.exit(f"{key}: not in the file service")
+        with pdfplumber.open(pdf) as doc:
+            text = "\n".join(f"=== page {i} ===\n{p.extract_text() or ''}"
+                             for i, p in enumerate(doc.pages, 1))
+        parsed = parse(text)
+        if "reason" in parsed:
+            report.append({"file": key, "skipped": parsed["reason"]})
+            continue
+        uploaded = datetime.fromisoformat(retained[key]["uploaded"].replace("Z", "+00:00"))
+        observed_at = uploaded.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        event, edge = rows_for(parsed, component_id=component_id, key=key,
+                               observed_at=observed_at, asserted_by=a.asserted_by)
+        events.append(event)
+        edges.append(edge)
+        report.append({"file": key, "event": event["id"], "period": event["details"]["native_identity"]["period"],
+                       "units": event["units_delta"], "parts": len(event["details"]["base_bonus"])})
+
+    ids = [e["id"] for e in events]
+    have = {r["id"] for r in json.loads(soma("sql", "SELECT id FROM reward_events WHERE id IN ({})".format(
+        ",".join("'" + i + "'" for i in ids)))) } if ids else set()
+    new_events = [e for e in events if e["id"] not in have]
+    new_edges = [e for e in edges if e["to_ref"] not in have]
+    print(json.dumps({"account": a.account, "new": len(new_events), "existing": len(have),
+                      "statements": report}, indent=1))
+    if a.dry_run or not new_events:
+        return
+    soma("insert", "provenance", stdin=json.dumps(new_edges))
+    soma("insert", "reward_events", stdin=json.dumps(new_events))
+
+
+if __name__ == "__main__":
+    main()

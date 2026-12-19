@@ -1,0 +1,180 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["websockets", "httpx"]
+# ///
+"""Read settled Public activity and portfolio without saving broker credentials."""
+
+import json
+import os
+import runpy
+import subprocess
+from pathlib import Path
+
+BASE = "https://api.public.com"
+
+
+def token():
+    import httpx
+
+    login = runpy.run_path(str(Path(__file__).with_name("login")))
+    # sources.public.secret names the saved Public API secret; the field is "credential"
+    secret = login["op_read"]("public", "credential")
+    # CLI auto-refresh persists its token, including a plaintext fallback.
+    response = httpx.post(
+        BASE + "/userapiauthservice/personal/access-tokens",
+        json={"secret": secret, "validityInMinutes": 15},
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()["accessToken"]
+
+
+def read(access, operation, account=None, cursor=None):
+    command = {
+        "accounts": ["accounts", "list"],
+        "history": ["history", "list", "--page-size", "25"],
+        "portfolio": ["portfolio", "show"],
+    }[operation]
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ["HOME"],
+        "PUBLIC_ACCESS_TOKEN": access,
+    }
+    if operation != "accounts":
+        if not account:
+            raise ValueError("Missing broker account")
+        env["PUBLIC_ACCOUNT_ID"] = account
+    if cursor:
+        command.extend(["--next-token", cursor])
+    result = subprocess.run(
+        ["public", "--json", "--base-url", BASE, "--no-auto-refresh", *command],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Public {operation} failed. No completeness claim.")
+    return json.loads(result.stdout)
+
+
+def record(event):
+    import hashlib
+    from datetime import datetime
+    from decimal import Decimal
+    from zoneinfo import ZoneInfo
+
+    native = event["id"]
+    stamp = datetime.fromisoformat(event["timestamp"])
+    cash = Decimal(event["netAmount"])
+    if not native or not stamp.tzinfo or not cash.is_finite():
+        raise ValueError("Invalid Public identity, timestamp or amount")
+    digest = hashlib.sha256(native.encode()).hexdigest()
+    raw = {
+        k: event.get(k)
+        for k in (
+            "timestamp",
+            "type",
+            "subType",
+            "symbol",
+            "securityType",
+            "side",
+            "netAmount",
+            "principalAmount",
+            "quantity",
+            "direction",
+            "fees",
+        )
+    }
+    raw.update(origin="public-history", id=digest)
+    row = {
+        "id": "public:" + digest,
+        "account_id": "public",
+        "raw": raw,
+        "date": stamp.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+        "amount": float(cash),
+        "bank_category": event["subType"],
+        "status": "Posted",
+        "synthetic": 0,
+    }
+    if event["type"] == "MONEY_MOVEMENT":
+        direction = {"DEPOSIT": "INCOMING", "WITHDRAWAL": "OUTGOING"}.get(
+            event["subType"]
+        )
+        if (
+            not direction
+            or direction != event["direction"]
+            or not cash
+            or (cash > 0) != (direction == "INCOMING")
+            or event.get("quantity")
+        ):
+            raise ValueError("Check movement against Public statement")
+        row["name"] = event["subType"]
+    elif event["type"] == "TRADE" and event["securityType"] in {"EQUITY", "ETF"}:
+        side = event["side"]
+        qty = abs(Decimal(event["quantity"]))
+        if (
+            not qty.is_finite()
+            or not qty
+            or not event["symbol"]
+            or side not in {"BUY", "SELL"}
+            or not cash
+            or (cash < 0) != (side == "BUY")
+        ):
+            raise ValueError("Check trade sign, units and fees")
+        row.update(
+            name=side + " " + event["symbol"],
+            ticker=event["symbol"],
+            qty=float(qty if side == "BUY" else -qty),
+        )
+    else:
+        raise ValueError(
+            "Unmapped Public activity. Compare with statement before ingestion."
+        )
+    return row
+
+
+def history(access, account):
+    rows, seen = {}, set()
+    cursor = None
+    while True:
+        page = read(access, "history", account, cursor)
+        for event in page["transactions"]:
+            row = record(event)
+            if rows.setdefault(row["id"], row) != row:
+                raise ValueError("Conflicting Public event ID")
+        cursor = page["nextToken"]
+        if cursor is None:
+            return list(rows.values())
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise ValueError("Invalid or repeated history cursor")
+        seen.add(cursor)
+
+
+def collect():
+    access = token()
+    accounts = read(access, "accounts")["accounts"]
+    (account,) = [a["accountId"] for a in accounts if a["accountType"] == "BROKERAGE"]
+    rows = history(access, account)
+    portfolio = read(access, "portfolio", account)
+    if portfolio["accountId"] != account or portfolio["accountType"] != "BROKERAGE":
+        raise ValueError("Portfolio scope changed")
+    units = {r["ticker"]: 0 for r in rows if r.get("ticker")}
+    seen = set()
+    for position in portfolio["positions"]:
+        symbol = position["instrument"]["symbol"]
+        if not symbol or symbol in seen:
+            raise ValueError("Ambiguous portfolio position")
+        seen.add(symbol)
+        units[symbol] = float(position["quantity"])
+    return {
+        "records": rows,
+        "stated": {"public": float(portfolio["cash"])},
+        "units": {"public": units},
+    }
+
+
+if __name__ == "__main__":
+    print(json.dumps(collect(), allow_nan=False))

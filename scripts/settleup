@@ -1,0 +1,607 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Turn a Settle Up CSV export into `shares` rows, parent tags and settlement legs.
+
+    settleup <export.csv> --group <tag> --me <name> [--me <other spelling>]
+             [--people "Name=<people.id>" ...] [--rate CUR=<USD per unit> ...]
+             [--settlement "<source>:<id>[=<why>]" ...] [--parent "<line>[,<line>]=<source>:<id>" ...]
+             [--evidence <retained file key>]
+             [--asserted-by agent:<id>] [--protect-since YYYY-MM-DD] [--dry-run]
+
+Every expense line that involves you:
+
+- You paid it: the line is matched to the transaction that paid it (any
+  source, negative, not internal, not already claimed, within 3% of its USD
+  total and three days, or 8% when the charge prints the line's exact native
+  amount; a USD line's charge is never more than 2 cents lower than the line
+  unless the charge is already filed under the purpose's kind of category;
+  consecutive lines entered within four hours may share one charge,
+  foreign ones only when it prints their exact total; a charge printing a
+  native amount more than 2% off, in another currency, or nothing at all from
+  a card that prints foreign amounts in this window is never the line's; bank
+  and ATM rows are never parents; and without a printed
+  amount the charge must fit the purpose: a ride pays only rides, a line
+  naming a ride brand needs a ride charge, a parent already filed under
+  another kind of category, or a home/recurring one when the purpose says
+  nothing, is not the line's). The parent joins the
+  group and its overlay category moves onto the shares. Your share is the
+  charge minus the friends' portions, so their repayments net it exactly and
+  the card's FX stays with you. A line paid only for friends gives no share:
+  the charge is excluded (reimbursed) in the group. A charge checked by hand
+  with --parent that is bigger than its lines leaves the rest as your own
+  share (you itemized only the friends' parts). An unmatched line (cash,
+  outside the ledger) becomes a standalone share with your own people id as
+  counterparty.
+- A friend paid: a standalone share for your portion, counterparty the payer.
+
+Transfers are not shares: the payment rows that settled them (Venmo, Zelle,
+Apple Cash) get overlay excluded, `Trip Settlement`, the group. A single
+candidate (same direction, amount within a cent, within 7 days, the payer's
+person when the row names one) is tagged automatically; combined or rounded
+settlements are checked by hand and passed with --settlement.
+
+USD: a USD line is itself; otherwise the export's converted amount when the
+group currency is USD; otherwise --rate CUR=<USD per unit>, whose source the
+operator states in the report. Never an invented rate.
+
+Categories: the parent's own spending category, else the purpose text, else
+`Unsure`. Share ids hash the line (group, time, purpose, payer) plus an
+occurrence suffix for identical lines, so a rerun writes only what changed;
+this group's Settle Up shares the export no longer has are soft-deleted, and a
+share category someone edited is kept. Every written share and overlay carries
+a provenance edge (`takeout`, `<evidence key>#L<csv line>`, `detail.cue` = the
+purpose). A settlement row another writer decided since --protect-since
+(default 24 hours ago) outside this group is held and reported, never
+overwritten; an Unsure filing is not a decision, so new evidence re-files it.
+A parent filed by anyone keeps its decision: the category rides onto the shares.
+`--dry-run` prints the plan and the group's net (paid - shares + settled).
+"""
+import argparse, csv, datetime as dt, hashlib, io, json, re, subprocess, sys
+from collections import defaultdict
+
+# first match wins; values are categories.name
+RULES = [(r"spectrum|wi-?fi|internet", "Internet"),
+         (r"\bgas bill|electric|utilit|con ?ed|coned|water bill|\bbills?\b", "Utilities"),
+         (r"\brent\b", "Rent"),
+         (r"flight|airfare|airline|ryanair|vueling|easyjet|air ?asia|vietjet|plane|✈|→", "Airfare"),
+         (r"uber|lyft|bolt|\bgrab\b|waymo|empower|free ?now|cabify", "Rideshare"),
+         (r"taxi|\bcab\b|metro|subway|\bbus\b|guagua|train|renfe|tram|tuk|tik ?tik|\bloca\b|\bmoto\b|scooter|bike|transit|parking|toll", "Transit"),
+         (r"rental car|car rental|\bcar\b.*rent|ferry|flixbus|bag storage|luggage|e-?visa|\bvisa\b|e isa", "Travel"),
+         (r"airbnb|hotel|hostel|villa|lodg|accommodation|booking|resort|\bstay\b|tourist tax|city tax", "Accommodation"),
+         (r"\bgas\b|gasolin|fuel|petrol|\bshell\b", "Gas"),
+         (r"grocer|supermarket|super market|mercadona|carrefour|lidl|aldi|whole foods|trader joe|olive oil|\bsalt\b|pepper|onion powder|spice|cream cheese|\bbread\b|baguette|\buvas\b", "Groceries"),
+         (r"7-?eleven|7-?11|family ?mart|convenience|\bwaters?\b|snack|band ?aid|sunscreen|toiletr|toothpaste|earplug", "Convenience"),
+         (r"ticket|tix|museum|tour\b|tours\b|entry|entrance|admission|club entr|coat check|cover|party|\bshow\b|concert|zip ?line|kayak|surf|snorkel|div(e|ing)|bowling|casino|pub crawl|excursion|hike|cruise|massage|festival|tennis|padel|golf|hookah|reservation|\btable\b", "Entertainment"),
+         (r"dish|sponge|swiffer|paper towel|lysol|soap|detergent|tv stand|wall mount|drill|hardware|mirror|shoe|backpack|poncho|shirt|bracelet|decoration|reynolds|foil|trash bag|hanger", "Department Stores"),
+         (r"entr[eé]e|\brice\b|thai|indian|mexican|pupus|poke|salad|soup|bowl|\bwrap\b|fries|nugget|donut|doughnut|hot ?dog|chips|takis|biscoff|yogurt|banana|fruit|mango|açaí|acai|empanada|arepa|dinner|din ?din|lunch|breakfast|brunch|brekky|food|meal|bite|restaurant|taverna|cafe|café|coffee|capuchino|cappuccino|espresso|pizza|slice|za+\b|burger|sandwich|sammie|kebab|gyro|souvlaki|ramen|sushi|tapas|paella|noodle|pho|banh|curry|dumpling|bagel|pastr|pastel|pasteis|paster|bakery|croissant|churro|gelato|ice cream|shaved ice|mcflurry|dessert|cake|cookie|waffle|crepe|taco|burrito|bbq|steak|chicken|pollo|sausage|chorizo|cheese|tartar|tuna|salmon|spring roll|seafood|oyster|duck|plátano|platano|mcdonald|in.?n.?out|kfc|subway sandwich|smoothie|juice|\boj\b|coke|tea\b|te de|houjicha|matcha|boba|drinks?|drank|beers?|\bipa\b|wine|ros[eé]\b|vermouth|cocktail|margarita|martini|mojito|shots?\b|soju|sake|guinness|guiness|somersby|cider|sangria|bar\b|pub\b|brewski|liqueur|booze|alcol|alcohol|bucket", "Dining"),
+         (r"cave|temple|\bwat\b|boat|park\b|garden|forest|palace|cathedral|castle|ruins|tower|game", "Entertainment"),
+         (r"pharmac|medic|doctor|clinic|hospital|vaccin", "Healthcare"),
+         (r"\bgym\b", "Gym"),
+         (r"laundry|souvenir|gift|sim card|e-?sim|haircut|\batm\b|\bfee\b|cigs|cigarette", "Other")]
+SETTLEMENT = "Trip Settlement"
+SETTLE_RX = re.compile(r"^\s*(debt settlement|settled? ?up|settlement|pago de deudas)\s*$", re.I)
+TOL, DAYS, COMBO_TOL, COMBO_MAX, COMBO_USD_MAX, PAY_DAYS = 0.03, 3, 0.015, 8, 3, 7
+WINDOW = dt.timedelta(hours=4)
+CLAIM_DAYS = 60  # a hand-checked settlement may predate the transfer line by weeks
+NAMED_TOL = 0.08  # the card printed the exact native amount: only the rate differs
+PRINTED_SLACK = 0.02  # a printed amount this close (tip, rounding) is a weaker match, further off a different purchase
+P2P = re.compile(r"^(sent to|received from|transfer to|from |to )|zelle|apple cash|\batm\b|withdr|\bbank\b", re.I)
+SHARE_COLS = ("id", "date", "amount", "category", "source", "source_id", "counterparty", "group", "origin", "note")
+OVERLAY_COLS = ("id", "source", "source_id", "group", "category", "excluded", "note")
+EDGE_COLS = ("id", "from_kind", "from_ref", "to_kind", "to_ref", "field", "rel", "detail", "asserted_by")
+
+
+def parse(raw: bytes) -> list[dict]:
+    """Rows of a Settle Up export; `n` is the CSV line the row ends on (header = 1)."""
+    text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+    reader, out = csv.DictReader(io.StringIO(text)), []
+    for r in reader:
+        names = [x.strip() for x in r["Who paid"].split(";")]
+        amounts = [float(x) for x in r["Amount"].split(";")]
+        whom = [x.strip() for x in r["For whom"].split(";")]
+        splits = [float(x) for x in r["Split amounts"].split(";")] if r["Split amounts"].strip() else []
+        rate = re.match(r"\s*([A-Z]{3}):", r["Exchange rate"] or "")
+        kind = r["Type"].strip()
+        # Settle Up nets "A paid X for B" exactly like a transfer A -> B; people log settle-ups that way too
+        if kind == "expense" and len(names) == 1 and len(whom) == 1 and whom != names and SETTLE_RX.search(r["Purpose"]):
+            kind = "transfer"
+        out.append({"n": reader.line_num, "raw": r, "type": kind, "purpose": r["Purpose"].strip(),
+                    "when": dt.datetime.strptime(r["Date & time"].strip(), "%Y-%m-%d %H:%M:%S"),
+                    "currency": r["Currency"].strip(), "total": sum(amounts),
+                    "converted": float(r["Converted amount"]) if r["Converted amount"].strip() else None,
+                    "group_currency": rate.group(1) if rate else None,
+                    "payers": dict(zip(names, amounts)), "splits": dict(zip(whom, splits))})
+    # a file without any exchange rate is single-currency: the group currency is the lines' own
+    single = {l["currency"] for l in out} if not any(l["group_currency"] for l in out) else set()
+    for l in out:
+        l["group_currency"] = l["group_currency"] or (next(iter(single)) if len(single) == 1 else None)
+    return out
+
+
+def line_usd(l: dict, rates: dict) -> float | None:
+    if l["currency"] == "USD":
+        return round(l["total"], 2)
+    if l["group_currency"] == "USD" and l["converted"] is not None:
+        return round(l["converted"], 2)
+    if l["currency"] in rates:
+        return round(l["total"] * rates[l["currency"]], 2)
+    return None
+
+
+def portion(l: dict, names, rates: dict) -> float:
+    """USD portion of the line consumed by `names`, split-weighted (splits can be off by a cent)."""
+    usd, tot = line_usd(l, rates), sum(l["splits"].values())
+    return 0.0 if not usd or not tot else usd * sum(v for k, v in l["splits"].items() if k in names) / tot
+
+
+def category(purpose: str) -> str:
+    p = purpose.lower()
+    return next((c for rx, c in RULES if re.search(rx, p)), "Unsure")
+
+
+def _days(a: str, b: dt.date) -> int:
+    return abs((dt.date.fromisoformat(a) - b).days)
+
+
+def _claimable(t: dict, group) -> bool:
+    return (t["amount"] < 0 and not P2P.search(t.get("name") or "") and t.get("kind") != "transfer"
+            and t.get("group") in (None, group) and not (t.get("excluded") and t.get("group") != group)
+            and not t.get("foreign_shares"))
+
+
+NATIVE = re.compile(r"([\d,]*\d\.\d{2,4})\s*([A-Z]{3}\b|Euro)")
+
+
+def _printed(t: dict, ls: list[dict]):
+    """True/False when the charge prints an amount in the lines' currency (BofA '7,240.00 THB',
+    U.S. Bank '5.5000 Euro') that equals/differs from their native total; None when it says nothing."""
+    cur = {l["currency"] for l in ls}
+    m = NATIVE.search(t.get("name") or "")
+    if len(cur) != 1 or "USD" in cur:
+        return None
+    if not m:
+        return False if t.get("prints") else None  # this card prints foreign amounts: silence means a dollar purchase
+    if {"Euro": "EUR"}.get(m.group(2), m.group(2)) not in cur:
+        return False  # charged in another currency
+    printed, total = float(m.group(1).replace(",", "")), sum(l["total"] for l in ls)
+    return True if abs(printed - total) < 0.006 else (False if abs(printed - total) > PRINTED_SLACK * total else "close")
+
+
+RIDE = re.compile(r"uber\s*\*\s*trip|ubr\*|\blyft\b|bolt\.eu|waymo|\btaxi|cabify|\bgrab\b|free ?now", re.I)
+RIDE_WORDS = re.compile(r"\b(uber|lyft|bolt|waymo|grab)\b", re.I)
+HOME = {"Software", "Streaming", "Rent", "Bills", "Utilities", "Internet", "Insurance", "Education", "Donations", "Gym"}
+FAMILY = {"Groceries": "Dining", "Convenience": "Dining", "Alcohol": "Dining", "Deli": "Dining", "Transit": "Travel",
+          "Rideshare": "Travel", "Airfare": "Travel", "Accommodation": "Travel", "Gas": "Travel"}
+
+
+def load_families(categories):
+    """Compare settlement clues with the category's catalog family at any depth."""
+    by_id = {r["id"]: r for r in categories}
+    for row in categories:
+        root = row
+        while root["parent_id"] in by_id:
+            root = by_id[root["parent_id"]]
+        FAMILY.setdefault(row["name"], FAMILY.get(root["name"], root["name"]))
+
+
+def _plausible(t: dict, ls: list[dict]) -> bool:
+    """A charge not confirmed by its printed native amount must fit what the lines say they bought."""
+    cats = {category(l["purpose"]) for l in ls} - {"Unsure"}
+    if not cats:
+        return _own(t) not in HOME  # nothing to compare: a parent filed as a home or recurring cost is not a trip purchase
+    if RIDE.search(t.get("name") or "") and not cats <= {"Transit", "Rideshare"}:
+        return False  # a ride never paid for dinner
+    if any(RIDE_WORDS.search(l["purpose"]) for l in ls) and not RIDE.search(t.get("name") or ""):
+        return False  # "Uber home" was not a restaurant charge
+    own = _own(t)
+    return not own or {FAMILY.get(c, c) for c in cats} == {FAMILY.get(own, own)}
+
+
+def _own(t: dict):
+    """The parent's own filed category when it says something about the purchase (not Other/Unsure)."""
+    c = t.get("category")
+    return c if c not in (None, "Other", "Unsure") and t.get("kind") in (None, "spending") else None
+
+
+def _agrees(t: dict, ls: list[dict]) -> bool:
+    own, cats = _own(t), {category(l["purpose"]) for l in ls} - {"Unsure"}
+    return bool(own and cats and {FAMILY.get(c, c) for c in cats} == {FAMILY.get(own, own)})
+
+
+def match(lines: list[dict], txns: list[dict], me: set, rates: dict | None = None, group=None, fixed: dict | None = None) -> dict:
+    """{line n: (source, source_id)} for the lines you paid alone; `fixed` holds hand-checked pairs."""
+    rates, out = rates or {}, dict(fixed or {})
+    used = set(out.values())
+    free = [t for t in txns if _claimable(t, group) and (t["source"], t["source_id"]) not in used]
+    printing = {t["source"] for t in txns if NATIVE.search(t.get("name") or "")}
+    free = [{**t, "prints": t["source"] in printing} for t in free]
+    mine = sorted((l for l in lines if l["type"] == "expense" and len(l["payers"]) == 1 and set(l["payers"]) <= me
+                   and line_usd(l, rates) and l["n"] not in out), key=lambda l: l["when"])
+    # one charge can pay a run of consecutive lines entered together (same day, within WINDOW)
+    units = [[l] for l in mine] + [mine[i:i + k] for k in range(2, COMBO_MAX + 1) for i in range(len(mine) - k + 1)
+                                   if mine[i + k - 1]["when"] - mine[i]["when"] <= WINDOW and mine[i]["when"].date() == mine[i + k - 1]["when"].date()]
+    # ponytail: consecutive runs only, not arbitrary subsets; a split purchase entered out of order stays unmatched
+    pairs = []
+    for u in units:
+        usd, day, tol = sum(line_usd(l, rates) for l in u), u[0]["when"].date(), TOL if len(u) == 1 else COMBO_TOL
+        for t in free:
+            off, days = abs(-t["amount"] - usd) / usd, _days(t["date"], day)
+            if all(l["currency"] == "USD" for l in u) and -t["amount"] < usd - 0.02 and not _agrees(t, u):
+                continue  # what you typed in dollars is what you paid: a tip can raise the charge; lower needs a parent filed alike
+            named = _printed(t, u)
+            # a run of foreign lines is one charge only when the charge prints their exact total
+            if named == "close" and days > 1:
+                named = False
+            if named is False or (len(u) > 1 and u[0]["currency"] != "USD" and named is not True) or (len(u) > COMBO_USD_MAX and named is not True):
+                continue
+            if named is not True and not _plausible(t, u):
+                continue
+            if days <= DAYS and (off <= tol or (named is True and off <= NAMED_TOL)):
+                exact = all(l["currency"] == "USD" for l in u) and abs(-t["amount"] - usd) < 0.005
+                score = (off + 0.01 * days + 0.005 * (len(u) - 1) - (0.05 if named is True else 0) + (0.03 if named == "close" else 0)
+                         - (0.02 if exact else 0))
+                pairs.append((score, [l["n"] for l in u], (t["source"], t["source_id"])))
+    for _, ns, k in sorted(pairs):
+        if k not in used and not any(n in out for n in ns):
+            used.add(k)
+            out.update({n: k for n in ns})
+    return out
+
+
+def _share_ids(lines: list[dict], group: str) -> dict:
+    seen, out = defaultdict(int), {}
+    for l in lines:
+        r = l["raw"]
+        base = hashlib.sha256(f"settleup:{group}:{r['Date & time']}:{r['Purpose']}:{r['Who paid'].strip()}".encode()).hexdigest()[:32]
+        k = seen[base]; seen[base] += 1
+        out[l["n"]] = base if k == 0 else hashlib.sha256(f"{base}:{k}".encode()).hexdigest()[:32]
+    return out
+
+
+def _fmt(x: float) -> str:
+    return f"{x:.2f}"
+
+
+def plan(lines, matches, txns, overlays, people, me, group, rates, settlements, payments, payment_people,
+         evidence="settleup-export", asserted_by="script:settleup", spending=None) -> dict:
+    """Desired shares, overlays and edges for one export, plus the group's net and what was left out."""
+    spending = spending or set()
+    by_n = {l["n"]: l for l in lines}
+    by_key = {(t["source"], t["source_id"]): t for t in [*txns, *payments]}
+    ids = _share_ids(lines, group)
+    me_id = next((people[m] for m in me if m in people), None)
+    shares, ovs, edges, held, skipped, unmatched, fronted, notes = [], {}, [], [], [], [], [], {}
+    net = {"paid": 0.0, "shares": 0.0, "settled": 0.0}
+
+    def edge(n, to_kind, to_ref, field, cue, confidence, **detail):
+        from_ref = f"{evidence}#L{n}"
+        edges.append({"id": f"takeout:{from_ref}:{to_kind}:{to_ref}", "from_kind": "takeout", "from_ref": from_ref,
+                      "to_kind": to_kind, "to_ref": to_ref, "field": field, "rel": "evidence_of", "asserted_by": asserted_by,
+                      "detail": json.dumps({"cue": cue, "confidence": confidence, **detail}, sort_keys=True, ensure_ascii=False)})
+
+    def overlay(key, protect=True, **vals):
+        oid = f"{key[0]}:{key[1]}"
+        cur = overlays.get(oid) or {}
+        if protect and cur.get("fresh") and cur.get("group") != group:
+            held.append({"id": oid, "why": f"filed today by another writer ({cur.get('category')}, group {cur.get('group')})"})
+            return None
+        row = ovs.setdefault(oid, {"id": oid, "source": key[0], "source_id": key[1], "group": group})
+        if "note" in vals and (cur.get("note") or "").strip() and "Settle Up" not in cur["note"]:
+            vals.pop("note")  # an existing human note stays
+        row.update(vals)
+        return oid
+
+    def share(l, amount, cat, basis, **extra):
+        sid = ids[l["n"]]
+        payer = ";".join(l["payers"])
+        mine = sum(v for k, v in l["splits"].items() if k in me)
+        note = f"{l['purpose']} - paid by {payer}, {l['raw']['Amount']} {l['currency']} total, my split {_fmt(mine)} {l['currency']}" + extra.pop("suffix", "")
+        row = {"id": sid, "date": l["when"].date().isoformat(), "amount": round(amount, 2), "category": cat, "group": group,
+               "origin": "settleup", "note": note, "line": l["n"], **extra}
+        shares.append(row)
+        net["shares"] += row["amount"]
+        edge(l["n"], "shares", sid, "category", l["purpose"] or "(no purpose)", "low" if cat == "Unsure" else ("high" if basis == "parent" else "medium"),
+             category_basis=basis, payer=payer, split=mine, total=l["total"], currency=l["currency"],
+             parent=f"{extra['source']}:{extra['source_id']}" if extra.get("source") else None)
+
+    # charges you paid: shares carry your part, the rest is what the friends repay
+    by_parent = defaultdict(list)
+    for n, key in matches.items():
+        by_parent[key].append(by_n[n])
+    for key, ls in by_parent.items():
+        t = by_key[key]
+        oid = f"{key[0]}:{key[1]}"
+        usd = sum(line_usd(l, rates) for l in ls)
+        mine = sum(portion(l, me, rates) for l in ls)
+        own_cat = t.get("category") if t.get("category") in spending else None
+        net["paid"] += t["amount"]
+        rest = round(t["amount"] + usd, 2)
+        if mine < 0.005 and rest < -max(1.0, TOL * -t["amount"]):  # a hand-checked charge bigger than its lines: the rest was mine
+            overlay(key, protect=False, category=None)
+            share(ls[0], rest, own_cat or category(ls[0]["purpose"]), "parent" if own_cat else "purpose", source=key[0], source_id=key[1],
+                  suffix=f"; my own unitemized part: charge {_fmt(-t['amount'])} USD less friends' {_fmt(usd)} USD")
+            for l in ls:
+                edge(l["n"], "overlay", oid, "group", l["purpose"], "high", parent_of=ids[ls[0]["n"]])
+            continue
+        if mine < 0.005:
+            names = sorted({k for l in ls for k in l["splits"] if k not in me})
+            overlay(key, protect=False, category=own_cat or category(ls[0]["purpose"]), excluded=1,
+                    note=f"Settle Up {group}: paid for {', '.join(names)} ({'; '.join(l['purpose'] for l in ls)}), repaid in the settle-up")
+            for l in ls:
+                edge(l["n"], "overlay", oid, "category", l["purpose"], "medium", fronted_for=names)
+            fronted.append({"parent": oid, "amount": t["amount"], "lines": [l["n"] for l in ls]})
+            continue
+        total = round(t["amount"] + (usd - mine), 2)
+        if not t["amount"] - 0.005 <= total < 0:  # the card came in under the friends' portions: split proportionally
+            total = round(t["amount"] * mine / usd, 2)
+        overlay(key, protect=False, category=None)
+        own = [l for l in ls if portion(l, me, rates) > 0]
+        left = total
+        for i, l in enumerate(own):
+            amt = left if i == len(own) - 1 else round(total * portion(l, me, rates) / mine, 2)
+            left = round(left - amt, 2)
+            share(l, amt, own_cat or category(l["purpose"]), "parent" if own_cat else "purpose",
+                  source=key[0], source_id=key[1],
+                  suffix=f"; charge {_fmt(-t['amount'])} USD less friends' {_fmt(usd - mine)} USD" if usd - mine > 0.004 else "")
+        for l in ls:
+            edge(l["n"], "overlay", oid, "group", l["purpose"], "high", parent_of=ids[l["n"]] if l in own else None)
+
+    # everything else that involves you
+    for l in lines:
+        if l["type"] != "expense" or l["n"] in matches:
+            continue
+        if line_usd(l, rates) is None and (set(l["payers"]) | set(l["splits"])) & me:
+            skipped.append({"line": l["n"], "purpose": l["purpose"], "why": f"no USD rate for {l['currency']}"})
+            continue
+        mine = portion(l, me, rates)
+        payers = list(l["payers"])
+        paid_alone = len(payers) == 1 and payers[0] in me
+        if paid_alone and line_usd(l, rates) and mine < 0.005:
+            unmatched.append({"line": l["n"], "purpose": l["purpose"], "usd": line_usd(l, rates), "mine": 0.0})
+            continue
+        if mine < 0.005:
+            continue
+        if paid_alone:
+            if not me_id:
+                skipped.append({"line": l["n"], "purpose": l["purpose"], "why": "no people id for me"}); continue
+            unmatched.append({"line": l["n"], "purpose": l["purpose"], "usd": line_usd(l, rates), "mine": round(mine, 2)})
+            share(l, -mine, category(l["purpose"]), "purpose", counterparty=me_id,
+                  suffix=" (no matching transaction found: paid in cash or outside the ledger)")
+            continue
+        friend = next((p for p in payers if p not in me and p in people), None)
+        if not friend:
+            skipped.append({"line": l["n"], "purpose": l["purpose"], "why": f"no people id for {', '.join(p for p in payers if p not in me)}", "mine": round(mine, 2)})
+            continue
+        co = sum(v for k, v in l["payers"].items() if k in me)
+        share(l, -mine, category(l["purpose"]), "purpose", counterparty=people[friend],
+              suffix=f" (I co-paid {_fmt(co)} {l['currency']} outside the ledger)" if co else "")
+
+    # settle-up transfers: the payment rows that moved the money
+    tagged, unsettled = {}, []
+    explicit = {}
+    for s in settlements:
+        ref, _, why = s.partition("=")
+        src, _, sid = ref.partition(":")
+        explicit[(src, sid)] = why
+    transfers = [l for l in lines if l["type"] == "transfer" and (set(l["payers"]) & me or set(l["splits"]) & me)]
+    for l in transfers:
+        to_me = bool(set(l["splits"]) & me)
+        other = next(iter(l["payers"] if to_me else l["splits"]))
+        usd, sign = line_usd(l, rates), 1 if to_me else -1
+        person = people.get(other)
+        found = [] if usd is None else [
+            (p["source"], p["source_id"]) for p in payments
+            if abs(p["amount"] - sign * usd) <= 0.011 and _days(p["date"], l["when"].date()) <= PAY_DAYS
+            and (not person or payment_people.get((p["source"], p["source_id"])) in (None, person))
+            and (person or not payment_people.get((p["source"], p["source_id"])))]
+        found = [k for k in found if k not in tagged and k not in explicit]
+        if len(found) == 1:
+            tagged[found[0]] = [l]
+        else:
+            claimed = next((k for k in explicit if payment_people.get(k) in (person, None) and k in by_key
+                            and (by_key[k]["amount"] > 0) == to_me and _days(by_key[k]["date"], l["when"].date()) <= CLAIM_DAYS), None)
+            if claimed:
+                tagged.setdefault(claimed, []).append(l)
+            else:
+                unsettled.append({"line": l["n"], "from": ";".join(l["payers"]), "to": ";".join(l["splits"]), "usd": usd,
+                                  "amount": l["total"], "currency": l["currency"], "candidates": [f"{a}:{b}" for a, b in found]})
+    for k in explicit:
+        tagged.setdefault(k, [])
+    for key, ls in tagged.items():
+        p = by_key.get(key)
+        if not p:
+            skipped.append({"settlement": f"{key[0]}:{key[1]}", "why": "row not found"}); continue
+        why = explicit.get(key)
+        desc = "; ".join(f"{';'.join(l['payers'])} -> {';'.join(l['splits'])} {l['raw']['Amount']} {l['currency']}" for l in ls)
+        oid = overlay(key, category=SETTLEMENT, excluded=1,
+                      note=f"Settle Up {group}: settlement leg ({desc or why})" + (f"; {why}" if why and desc else ""))
+        if not oid:
+            continue
+        net["settled"] += p["amount"]
+        for l in ls or [None]:
+            n = l["n"] if l else "transfers"
+            edge(n, "overlay", oid, "category", (l["purpose"] if l else "") or why or "settlement", "high" if not why else "medium",
+                 transfer=desc or None, checked_by_hand=why or None)
+    net["residual"] = round(net["paid"] - net["shares"] + net["settled"], 2)
+    return {"shares": shares, "overlays": list(ovs.values()), "edges": edges, "held": held, "skipped": skipped,
+            "unmatched": unmatched, "fronted": fronted, "unsettled": unsettled, "net": net["residual"], "totals": net}
+
+
+def fresh(o: dict, since: str, group: str) -> bool:
+    """Another writer decided this row since `since`, outside this group. Unsure is a request for evidence, not a decision."""
+    return o["updated_at"] >= since and o.get("group") != group and o.get("category") != "Unsure"
+
+
+def _norm(v):
+    return round(v, 2) if isinstance(v, float) else v
+
+
+def diff(p: dict, stored: dict) -> dict:
+    """Rows of the plan that differ from what is stored (tombstoned rows are never revived)."""
+    out = {}
+    for table, rows, cols in (("shares", p["shares"], SHARE_COLS), ("overlay", p["overlays"], OVERLAY_COLS), ("provenance", p["edges"], EDGE_COLS)):
+        have, out[table] = stored.get(table, {}), []
+        for r in rows:
+            cur = have.get(r["id"])
+            if cur and cur.get("deleted_at"):
+                continue
+            keys = [k for k in r if k in cols and k != "asserted_by"]
+            if cur is None or any(_norm(cur.get(k)) != _norm(r[k]) for k in keys):
+                out[table].append({k: r[k] for k in r if k in cols})
+    return out
+
+
+# --- IO ----------------------------------------------------------------------
+
+def soma(*args):
+    r = subprocess.run(["soma", *args], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"soma {args[0]} failed: {r.stderr[-800:]}")
+    return json.loads(r.stdout or "[]") if args[0] == "sql" else r.stdout
+
+
+def q(v) -> str:
+    if v is None:
+        return "NULL"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def qlist(xs) -> str:
+    return ",".join(q(x) for x in xs) or "NULL"
+
+
+def upsert(table: str, rows: list[dict]):
+    for cols in {tuple(r) for r in rows}:
+        batch = [r for r in rows if tuple(r) == cols]
+        for i in range(0, len(batch), 50):
+            values = ",".join("(" + ",".join(q(r[c]) for c in cols) + ")" for r in batch[i:i + 50])
+            sets = ",".join(f'"{c}" = excluded."{c}"' for c in cols if c != "id")
+            soma("sql", f'INSERT INTO {table} ({",".join(chr(34) + c + chr(34) for c in cols)}) VALUES {values} ON CONFLICT(id) DO UPDATE SET {sets}')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("csv"); ap.add_argument("--group", required=True)
+    ap.add_argument("--me", action="append", required=True, help="your name in the export (repeat for each spelling)")
+    ap.add_argument("--people", action="append", default=[], help="Settle Up name=people.id")
+    ap.add_argument("--rate", action="append", default=[], help="CUR=USD per unit, for a non-USD group")
+    ap.add_argument("--settlement", action="append", default=[], help="source:id[=why] of a payment checked by hand")
+    ap.add_argument("--parent", action="append", default=[], help="<csv line>[,<line>...]=source:id, a charge checked by hand")
+    ap.add_argument("--evidence", help="retained key of the export in soma files (required to write)")
+    ap.add_argument("--asserted-by", default="script:settleup")
+    ap.add_argument("--protect-since", default=(dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    help="overlays another writer decided since then (not Unsure) are held; default 24 hours ago")
+    ap.add_argument("--dry-run", action="store_true"); ap.add_argument("--verbose", action="store_true")
+    a = ap.parse_args()
+    if not a.dry_run and not a.evidence:
+        sys.exit("--evidence <retained file key> is required to write: retain the export first")
+    me, people = set(a.me), dict(p.split("=", 1) for p in a.people)
+    rates = {k: float(v) for k, v in (r.split("=", 1) for r in a.rate)}
+    lines = parse(open(a.csv, "rb").read())
+    days = [l["when"].date() for l in lines]
+    lo, hi = (min(days) - dt.timedelta(days=DAYS + 1)).isoformat(), (max(days) + dt.timedelta(days=PAY_DAYS + 30)).isoformat()
+    categories = soma("sql", "SELECT id, name, kind, parent_id FROM categories WHERE deleted_at IS NULL")
+    load_families(categories)
+    kinds = {r["name"]: r["kind"] for r in categories}
+    fixed = {int(n): tuple(ref.split(":", 1)) for spec in a.parent for ns, _, ref in [spec.partition("=")] for n in ns.split(",")}
+    explicit = [s.partition("=")[0].partition(":") for s in a.settlement] + [(src, ":", sid) for src, sid in set(fixed.values())]
+    cols = 'source, source_id, date, amount, name, category, excluded, "group"'
+    txns = soma("sql", f"SELECT {cols} FROM txns WHERE date BETWEEN '{lo}' AND '{hi}' AND amount < 0 AND internal = 0 AND synthetic IS NOT 1")
+    payments = soma("sql", f"SELECT {cols} FROM txns WHERE ((date BETWEEN '{lo}' AND '{hi}' AND (source IN ('venmo', 'apple_cash') OR name LIKE '%Zelle%'))"
+                           + "".join(f" OR (source = {q(s)} AND source_id = {q(i)})" for s, _, i in explicit) + ") AND internal = 0")
+    keys = {f"{t['source']}:{t['source_id']}" for t in [*txns, *payments]}
+    overlays = {}
+    for chunk in [sorted(keys)[i:i + 400] for i in range(0, len(keys), 400)]:
+        for o in soma("sql", f'SELECT id, source, source_id, category, excluded, "group", note, updated_at FROM overlay WHERE deleted_at IS NULL AND id IN ({qlist(chunk)})'):
+            o["fresh"] = fresh(o, a.protect_since, a.group)
+            overlays[o["id"]] = o
+    shares_now = soma("sql", f'SELECT * FROM shares WHERE "group" = {q(a.group)} OR (source IS NOT NULL AND source || \':\' || source_id IN ({qlist(keys)}))')
+    foreign = {f"{s['source']}:{s['source_id']}" for s in shares_now if s["source"] and s["deleted_at"] is None and (s["group"] != a.group or s["origin"] != "settleup")}
+    for t in [*txns, *payments]:
+        k = f"{t['source']}:{t['source_id']}"
+        t["kind"] = kinds.get(t["category"])
+        t["foreign_shares"] = k in foreign
+        t["fresh"] = (overlays.get(k) or {}).get("fresh", False)
+    # a parent's category moved onto its shares on the first run: read it back so a rerun plans the same rows
+    mine_now = [x["id"] for x in shares_now if x["group"] == a.group and x["origin"] == "settleup" and x["deleted_at"] is None]
+    moved = {}
+    for i in range(0, len(mine_now), 300):
+        for e in soma("sql", f"SELECT to_ref, detail FROM provenance WHERE deleted_at IS NULL AND from_kind = 'takeout' AND to_kind = 'shares' AND to_ref IN ({qlist(mine_now[i:i + 300])})"):
+            if json.loads(e["detail"] or "{}").get("category_basis") == "parent":
+                x = next(x for x in shares_now if x["id"] == e["to_ref"])
+                moved[f"{x['source']}:{x['source_id']}"] = x["category"]
+    for t in [*txns, *payments]:
+        k = f"{t['source']}:{t['source_id']}"
+        if t["category"] is None and t["group"] == a.group and k in moved:
+            t["category"], t["kind"] = moved[k], kinds.get(moved[k])
+    # who paid a payment: Venmo rows link to a person through people-sync; Zelle/Apple Cash rows by the person's name
+    names = {r["id"]: r["name"] for r in soma("sql", f"SELECT id, name FROM people WHERE id IN ({qlist(people.values())})")}
+    pay_people = {}
+    for r in soma("sql", "SELECT p.from_ref, pa.person_id FROM provenance p JOIN person_accounts pa ON pa.platform = 'venmo' AND 'venmo:' || pa.source_id = p.to_ref AND pa.deleted_at IS NULL "
+                         f"WHERE p.deleted_at IS NULL AND p.from_kind = 'txn' AND p.to_kind = 'people_sync_records' AND p.from_ref IN ({qlist(keys)})"):
+        pay_people[tuple(r["from_ref"].split(":", 1))] = r["person_id"]
+    for t in payments:
+        if t["source"] != "venmo":
+            hit = [pid for pid, nm in names.items() if all(tok in (t["name"] or "").lower() for tok in nm.lower().split())]
+            if len(hit) == 1:
+                pay_people[(t["source"], t["source_id"])] = hit[0]
+    have = {(t["source"], t["source_id"]) for t in txns}
+    txns += [t for t in payments if (t["source"], t["source_id"]) in set(fixed.values()) - have]
+    m = match(lines, txns, me, rates, a.group, fixed)
+    spending = {k for k, v in kinds.items() if v == "spending"}
+    p = plan(lines, m, txns, overlays, people, me, a.group, rates, a.settlement, payments, pay_people,
+             evidence=a.evidence or "settleup-export", asserted_by=a.asserted_by, spending=spending)
+    # a share category someone edited after the import stays theirs
+    edited = {r["row_id"] for r in soma("sql", f"SELECT DISTINCT row_id FROM history WHERE tbl = 'shares' AND col = 'category' AND row_id IN ({qlist(s['id'] for s in shares_now)})")}
+    cur_shares = {s["id"]: s for s in shares_now}
+    for s in p["shares"]:
+        if s["id"] in edited:
+            s["category"] = cur_shares[s["id"]]["category"]
+    stale = [s for s in shares_now if s["group"] == a.group and s["origin"] == "settleup" and s["deleted_at"] is None and s["id"] not in {x["id"] for x in p["shares"]}]
+    planned_ov = {o["id"] for o in p["overlays"]}
+    stale_parents = sorted({f"{s['source']}:{s['source_id']}" for s in stale if s["source"]} - planned_ov)
+    in_group = soma("sql", f'SELECT source, source_id, amount, category FROM txns WHERE "group" = {q(a.group)}')
+    others = [r for r in in_group if f"{r['source']}:{r['source_id']}" not in planned_ov and f"{r['source']}:{r['source_id']}" not in stale_parents]
+    edge_ids = [e["id"] for e in p["edges"]]
+    stored = {"shares": cur_shares, "overlay": overlays,
+              "provenance": {e["id"]: e for i in range(0, len(edge_ids), 300) for e in soma("sql", f"SELECT * FROM provenance WHERE id IN ({qlist(edge_ids[i:i + 300])})")}}
+    w = diff(p, stored)
+    mine_lines = [l for l in lines if l["type"] == "expense" and (set(l["payers"]) & me or set(l["splits"]) & me)]
+    report = {"group": a.group, "lines": {"expense": sum(l["type"] == "expense" for l in lines), "transfer": sum(l["type"] == "transfer" for l in lines), "involving_me": len(mine_lines)},
+              "shares": {"attached": sum(1 for s in p["shares"] if s.get("source")), "standalone": sum(1 for s in p["shares"] if not s.get("source")),
+                         "total": round(sum(s["amount"] for s in p["shares"]), 2), "unsure": sum(s["category"] == "Unsure" for s in p["shares"])},
+              "parents": len({(s.get("source"), s.get("source_id")) for s in p["shares"] if s.get("source")}), "fronted": p["fronted"],
+              "unmatched_self_paid": p["unmatched"], "skipped": p["skipped"], "held": p["held"], "unsettled_transfers": p["unsettled"],
+              "settlements": [o["id"] for o in p["overlays"] if o.get("category") == SETTLEMENT],
+              "net": {**{k: round(v, 2) for k, v in p["totals"].items()}, "other_rows_in_group": others},
+              "stale_shares": [s["id"] for s in stale], "stale_parents": stale_parents,
+              "writes": {k: len(v) for k, v in w.items()}}
+    if a.verbose:
+        report["share_rows"] = [{k: s.get(k) for k in ("line", "date", "amount", "category", "source", "source_id", "counterparty", "note")} for s in p["shares"]]
+    print(json.dumps(report, indent=1, ensure_ascii=False, default=str))
+    if a.dry_run:
+        return
+    if p["skipped"]:
+        sys.exit("refusing writes: skipped export lines need resolved People mappings or FX evidence; inspect --dry-run")
+    # edges first, then parents (category off), then shares, then the other overlays, then the stale leftovers
+    upsert("provenance", w["provenance"])
+    parents = {f"{s['source']}:{s['source_id']}" for s in p["shares"] if s.get("source")}
+    upsert("overlay", [o for o in w["overlay"] if o["id"] in parents])
+    upsert("shares", w["shares"])
+    upsert("overlay", [o for o in w["overlay"] if o["id"] not in parents])
+    if stale:
+        soma("sql", f"UPDATE shares SET deleted_at = updated_at WHERE id IN ({qlist(s['id'] for s in stale)})")
+    for oid in stale_parents:  # a parent the export no longer splits gets its category back
+        cat = next(s["category"] for s in stale if f"{s['source']}:{s['source_id']}" == oid)
+        soma("sql", f'UPDATE overlay SET "group" = NULL, category = {q(cat)} WHERE id = {q(oid)} AND deleted_at IS NULL '
+                    f"AND NOT EXISTS (SELECT 1 FROM shares s WHERE s.source || ':' || s.source_id = {q(oid)} AND s.deleted_at IS NULL)")
+    print(f"wrote {sum(len(v) for v in w.values())} rows, soft-deleted {len(stale)} stale shares, released {len(stale_parents)} parents", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
