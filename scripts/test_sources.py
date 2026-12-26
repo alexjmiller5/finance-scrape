@@ -13,11 +13,11 @@ from unittest.mock import patch
 
 
 DATA_SOURCES = {
-    "amazon", "apple_cash", "uber", "giftogram", "bofa", "bofa_investments", "wells_fargo",
+    "amazon", "apple_cash", "uber", "giftogram", "paypal", "bofa", "bofa_investments", "wells_fargo",
     "us_bank", "everbank", "venmo", "public", "coinbase", "etrade", "fidelity", "bilt", "td", "cash",
 }
 LOGIN_SOURCES = {
-    "amazon", "uber", "uber_wallet", "bofa", "wells_fargo", "us_bank", "everbank",
+    "amazon", "uber", "uber_wallet", "paypal", "bofa", "wells_fargo", "us_bank", "everbank",
     "venmo", "coinbase", "etrade", "fidelity", "bilt", "jetblue", "american", "delta", "united",
     "singapore", "tap", "amtrak", "hyatt", "hilton", "marriott", "chipotle", "qatar", "amc",
 }
@@ -43,4 +43,4 @@ for name, expected in [("login", LOGIN_SOURCES), ("ingest", DATA_SOURCES), ("rec
         except SystemExit as error:
             assert error.code == 2
 
-print("source choices: 25 login sources, 17 data sources; unsupported sources rejected")
+print("source choices: 26 login sources, 18 data sources; unsupported sources rejected")

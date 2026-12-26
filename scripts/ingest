@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 SOURCES = {
-    "amazon", "apple_cash", "uber", "giftogram",
+    "amazon", "apple_cash", "uber", "giftogram", "paypal",
     "bofa", "bofa_investments", "wells_fargo", "us_bank", "everbank",
     "venmo", "public", "coinbase", "etrade", "fidelity", "bilt", "td", "cash",
 }

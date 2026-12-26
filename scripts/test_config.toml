@@ -70,6 +70,10 @@ port = 9411
 item = "fixture/marriott"
 port = 9421
 
+[sources.paypal]
+item = "fixture/paypal"
+port = 9428
+
 [sources.qatar]
 item = "fixture/qatar"
 port = 9424

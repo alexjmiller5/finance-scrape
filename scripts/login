@@ -55,7 +55,7 @@ PROFILES = Path(CONFIG["profiles_dir"]).expanduser()
 
 
 # Sources with their own playbook; the rest share the points playbook.
-PLAYBOOKS = {"amazon", "bilt", "bofa", "coinbase", "etrade", "everbank", "fidelity", "uber", "us-bank", "venmo", "wells-fargo"}
+PLAYBOOKS = {"amazon", "bilt", "bofa", "coinbase", "etrade", "everbank", "fidelity", "paypal", "uber", "us-bank", "venmo", "wells-fargo"}
 
 # Loyalty / stored-value sites share field discovery, with narrow overrides
 # for controls or input events that their current forms require.
@@ -66,6 +66,7 @@ GENERIC = {
                  "url_re": r"^https://www\.coinbase\.com/transactions(?:[/?#]|$)",
                  "done_re": r"Transactions"},
     "amazon":     {"item": True, "url": "https://www.amazon.com/ap/signin?openid.return_to=https%3A%2F%2Fwww.amazon.com%2Fgp%2Fcss%2Fhomepage.html&openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.assoc_handle=usflex&openid.mode=checkid_setup&openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0", "totp": True, "trusted_submit": True, "no_webauthn": True, "done_re": r"Your Orders|Sign Out"},
+    "paypal":     {"item": True, "url": "https://www.paypal.com/myaccount/summary", "totp": True, "trusted_submit": True, "no_webauthn": True, "done_re": r"LOG OUT|Log Out", "url_re": r"^https://www\.paypal\.com/myaccount", "login_mail": {"from": "paypal.com", "subject_only": True, "subject": r"^Login from a new device$"}},
     "uber":       {"item": True, "url": "https://riders.uber.com/trips", "no_webauthn": True, "open_after_user": ["Close", "Send code via SMS", "Next", "Login with password", "Next"], "sms_hint": "Uber", "done_re": r"\bActivity\b", "url_re": r"^https://riders\.uber\.com", "login_mail": {"from": "uber.com", "subject": r"New device sign-in"}},
     "uber_wallet": {"item": True, "url": "https://wallet.uber.com/", "no_webauthn": True, "open_after_user": ["Close", "Send code via SMS", "Next", "Login with password", "Next"], "sms_hint": "Uber", "done_re": r"Uber balances|Payment Methods", "url_re": r"^https://wallet\.uber\.com", "login_mail": {"from": "uber.com", "subject": r"New device sign-in"}},
     "jetblue":    {"item": True, "url": "https://trueblue.jetblue.com/", "passwordless": True, "email_code": "jetblue", "email_button": "Send me an email", "magic_link": {"marker": "Send me an email", "gmail_query": "from:jetblue.com newer_than:1h", "regex": r"https://[\w.]*jetblue\.com/[^\s\"<>]*(?:token|code|key)=[\w.\-]+", "confirm_text": "Continue", "done_text": "TrueBlue"}, "done_re": r"Sign out|Log out|My TrueBlue|Points balance"},
@@ -1029,7 +1030,7 @@ def _ok(cmd: list[str], host: str | None = None) -> bool:
 def mail_verdict(subject: str, body: str, allow: str, subject_only: bool = False) -> str | None:
     """None if this is not the source's login email, else 'archive' or 'untouched' (a warning).
 
-    subject_only: the source's body always names fraud in boilerplate (BofA, Venmo), so an
+    subject_only: the source's body always names fraud in boilerplate (BofA, Venmo, PayPal), so an
     exact, anchored confirmation subject decides and only the subject is checked for warnings."""
     if not re.search(allow, subject.strip(), re.IGNORECASE):
         return None

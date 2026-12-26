@@ -14,6 +14,7 @@ COMMANDS = {
     "reconcile": "prove a scrape is complete against stated balances",
     "settleup": "turn a Settle Up export into shares and settlements",
     "coinbase": "turn Coinbase CSV exports into ingest records",
+    "paypal-activity": "turn PayPal activity exports into ingest records",
     "venmo-statements": "prepare Venmo statement CSVs for ingest",
     "public-history": "read Public activity and portfolio through its API",
     "plan-navs": "load workplace plan fund prices from retained captures",

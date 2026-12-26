@@ -1,0 +1,127 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""Turn PayPal activity exports (CSV, all transactions) into ingest records. Fail closed on new lines."""
+
+import argparse
+import csv
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+FIELDS = [
+    "Date", "Time", "TimeZone", "Name", "Type", "Status", "Currency", "Amount", "Fees", "Total",
+    "Exchange Rate", "Receipt ID", "Balance", "Transaction ID", "Item Title",
+]
+ZONES = {"PST": -8, "PDT": -7}
+HOLD = "General Authorization"  # a hold: repeats one ID and never moves the balance
+CONVERSION = "General Currency Conversion"
+# Direction each balance-affecting type must have; 0 = either way.
+SIGNS = {
+    "Express Checkout Payment": -1,
+    "Website Payment": -1,
+    "Mobile Payment": 0,
+    "Bank Deposit to PP Account": 1,
+    "General Card Deposit": 1,
+    "User Initiated Withdrawal": -1,
+    "MSB Redemption": 1,
+}
+# The export shows a bank funding deposit as Pending for good, even years after the bank leg
+# posted and the payment it funded completed. Every other line must be Completed.
+STAYS_PENDING = {"Bank Deposit to PP Account"}
+
+
+def number(value):
+    n = Decimal(value.replace(",", ""))
+    if not n.is_finite():
+        raise ValueError("Nonfinite export amount")
+    return n
+
+
+def lines(streams):
+    seen = []
+    for stream in streams:
+        reader = csv.reader(stream)
+        header = next(reader, [])
+        if [h.lstrip("\ufeff").strip('"') for h in header] != FIELDS:  # a BOM left in defeats the first quote
+            raise ValueError("Unexpected PayPal activity header")
+        for values in reader:
+            if not values:
+                continue
+            line = dict(zip(FIELDS, values, strict=True))
+            if line not in seen:  # overlapping exports repeat lines
+                seen.append(line)
+    return seen
+
+
+def parse(streams, account, currency):
+    holds, conversions, entries = 0, {}, {}
+    for line in lines(streams):
+        kind = line["Type"].strip()
+        if not line["Transaction ID"]:
+            raise ValueError("Line without a transaction ID")
+        if kind == HOLD:
+            holds += 1
+        elif kind == CONVERSION:
+            conversions.setdefault((line["Date"], line["Time"], line["TimeZone"]), []).append(line)
+        elif entries.setdefault(line["Transaction ID"], line) != line:
+            raise ValueError(f"Two versions of transaction {line['Transaction ID']}")
+    records, folded = [], 0
+    for line in entries.values():
+        kind, total = line["Type"].strip(), number(line["Total"])
+        pending = line["Status"] == "Pending" and kind in STAYS_PENDING
+        if kind not in SIGNS or not (line["Status"] == "Completed" or pending):
+            raise ValueError(f"Unknown type or status: {kind!r} {line['Status']!r}")
+        if total == 0 or total * SIGNS[kind] < 0:
+            raise ValueError(f"Unexpected direction for {kind!r}")
+        if line["TimeZone"] not in ZONES:
+            raise ValueError(f"Unknown time zone {line['TimeZone']!r}")
+        stamp = datetime.strptime(f"{line['Date']} {line['Time']}", "%m/%d/%Y %H:%M:%S").replace(
+            tzinfo=timezone(timedelta(hours=ZONES[line["TimeZone"]]))
+        )
+        raw = {"origin": "paypal-activity-csv", "line": line}
+        if line["Currency"] != currency:
+            # The payment is in a foreign currency; its conversion pair carries what left the balance.
+            pair = conversions.pop((line["Date"], line["Time"], line["TimeZone"]), [])
+            home = [c for c in pair if c["Currency"] == currency]
+            away = [c for c in pair if c["Currency"] == line["Currency"]]
+            if len(pair) != 2 or len(home) != 1 or len(away) != 1 or number(away[0]["Total"]) != -total:
+                raise ValueError(f"No currency conversion for transaction {line['Transaction ID']}")
+            total, raw["conversion"], folded = number(home[0]["Total"]), pair, folded + 2
+        records.append({
+            "id": line["Transaction ID"],
+            "account_id": account,
+            "date": stamp.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "amount": float(total),
+            "name": line["Name"] or kind,
+            "payee": line["Name"] or None,
+            "memo": line["Item Title"] or None,
+            "bank_category": kind,
+            "status": "Posted",  # raw.line keeps the export's own Status
+            "raw": raw,
+        })
+    if conversions:
+        raise ValueError("Currency conversion without its payment")
+    summary = {
+        "records": len(records),
+        "authorizations_skipped": holds,
+        "conversions_folded": folded,
+        "ending_balance": float(sum(Decimal(str(r["amount"])) for r in records)),
+    }
+    return records, summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--account", required=True)
+    parser.add_argument("--currency", default="USD", help="the account's currency (default USD)")
+    parser.add_argument("files", nargs="+")
+    args = parser.parse_args()
+    streams = [open(path, encoding="utf-8-sig", newline="") for path in args.files]
+    records, summary = parse(streams, args.account, args.currency)
+    print(json.dumps(summary), file=sys.stderr)
+    print(json.dumps(records, allow_nan=False, ensure_ascii=False))

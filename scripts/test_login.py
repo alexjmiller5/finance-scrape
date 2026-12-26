@@ -200,7 +200,7 @@ def check_next_references():
         "uber": ("uber", "uber_wallet"),
         "us-bank": ("us_bank",), "wells-fargo": ("wells_fargo",),
         **{name: (name,) for name in ("amazon", "bilt", "bofa", "coinbase", "etrade", "everbank",
-                                      "fidelity", "venmo")},
+                                      "fidelity", "paypal", "venmo")},
     }
     assert {source for group in guides.values() for source in group} == set(module["CONFIG"]["sources"]) - {"public"}
     with patch.dict(module, {"chrome_running": lambda _port: True,
@@ -388,6 +388,7 @@ LOGIN_SUBJECTS = {
     "bofa": "Security alert: Your User ID was used to log in from a new device at 6:15 p.m. ET on Sep 09",
     "bilt": "New login on your Bilt account",
     "venmo": "New remembered device added to your account",
+    "paypal": "Login from a new device",
     "uber": "New device sign-in",
     "uber_wallet": "New device sign-in",
     "american": "American Airlines: Confirm your AAdvantage account login authentication request",
@@ -671,11 +672,11 @@ BOILERPLATE = ("<p>If you don't recognize this activity, it may be unauthorized 
 
 
 def test_subject_only_login_mail():
-    """BofA and Venmo bodies always name fraud: their exact confirmation subject decides, the body is ignored."""
+    """BofA, Venmo and PayPal bodies always name fraud: their exact confirmation subject decides, the body is ignored."""
     m = _login_module()
     flows, verdict = {**m["FLOWS"], **m["GENERIC"]}, m["mail_verdict"]
-    assert {s for s, f in flows.items() if (f.get("login_mail") or {}).get("subject_only")} == {"bofa", "venmo"}
-    for source in ("bofa", "venmo"):
+    assert {s for s, f in flows.items() if (f.get("login_mail") or {}).get("subject_only")} == {"bofa", "venmo", "paypal"}
+    for source in ("bofa", "venmo", "paypal"):
         lm = flows[source]["login_mail"]
         assert verdict(LOGIN_SUBJECTS[source], BOILERPLATE, lm["subject"], True) == "archive", source
     bofa, venmo = flows["bofa"]["login_mail"]["subject"], flows["venmo"]["login_mail"]["subject"]
