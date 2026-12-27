@@ -12,6 +12,13 @@ import subprocess
 from pathlib import Path
 
 BASE = "https://api.public.com"
+# Soma account for each Public account type. High-yield cash is a separate ledger.
+ACCOUNTS = {
+    "BROKERAGE": "public",
+    "ROTH_IRA": "public-roth-ira",
+    "TRADITIONAL_IRA": "public-traditional-ira",
+}
+IGNORED = {"HIGH_YIELD"}
 
 
 def token():
@@ -60,7 +67,29 @@ def read(access, operation, account=None, cursor=None):
     return json.loads(result.stdout)
 
 
-def record(event):
+def movement_name(event):
+    """Fixed labels only: Public's descriptions can carry payment identifiers."""
+    kind, text = event["subType"], event.get("description") or ""
+    subscription = text.startswith("Subscription fee ")
+    if kind in {"DEPOSIT", "WITHDRAWAL"}:
+        expected, name = {"DEPOSIT": "INCOMING", "WITHDRAWAL": "OUTGOING"}[kind], kind
+    elif kind == "FEE" and subscription:
+        expected, name = "OUTGOING", "Subscription fee"
+    elif kind == "MISC" and subscription:
+        expected, name = "INCOMING", "Subscription fee refund"
+    elif kind == "MISC" and text == "Deposit Match Bonus":
+        expected, name = "INCOMING", text
+    elif kind == "MISC" and text == "Cash adjusted":
+        # Broker and IRA transfers, both ways.
+        expected, name = event["direction"], text
+    else:
+        raise ValueError("Check movement against Public statement")
+    if event["direction"] != expected:
+        raise ValueError("Check movement against Public statement")
+    return name
+
+
+def record(event, account="public"):
     import hashlib
     from datetime import datetime
     from decimal import Decimal
@@ -68,7 +97,10 @@ def record(event):
 
     native = event["id"]
     stamp = datetime.fromisoformat(event["timestamp"])
-    cash = Decimal(event["netAmount"])
+    adjustment = event["type"] == "POSITION_ADJUSTMENT"
+    if adjustment and event["netAmount"] is not None:
+        raise ValueError("Check position adjustment against Public statement")
+    cash = Decimal(0 if adjustment else event["netAmount"])
     if not native or not stamp.tzinfo or not cash.is_finite():
         raise ValueError("Invalid Public identity, timestamp or amount")
     digest = hashlib.sha256(native.encode()).hexdigest()
@@ -91,7 +123,7 @@ def record(event):
     raw.update(origin="public-history", id=digest)
     row = {
         "id": "public:" + digest,
-        "account_id": "public",
+        "account_id": account,
         "raw": raw,
         "date": stamp.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
         "amount": float(cash),
@@ -100,18 +132,31 @@ def record(event):
         "synthetic": 0,
     }
     if event["type"] == "MONEY_MOVEMENT":
-        direction = {"DEPOSIT": "INCOMING", "WITHDRAWAL": "OUTGOING"}.get(
-            event["subType"]
-        )
+        name = movement_name(event)
         if (
-            not direction
-            or direction != event["direction"]
+            event["direction"] not in {"INCOMING", "OUTGOING"}
             or not cash
-            or (cash > 0) != (direction == "INCOMING")
+            or (cash > 0) != (event["direction"] == "INCOMING")
             or event.get("quantity")
         ):
             raise ValueError("Check movement against Public statement")
-        row["name"] = event["subType"]
+        row["name"] = name
+    elif adjustment:
+        qty = Decimal(event["quantity"])
+        if (
+            event["subType"] != "MISC"
+            or event["securityType"] not in {"EQUITY", "ETF"}
+            or not event["symbol"]
+            or not qty.is_finite()
+            or not qty
+            or (qty > 0) != (event["direction"] == "INCOMING")
+        ):
+            raise ValueError("Check position adjustment against Public statement")
+        row.update(
+            name="Position adjusted " + event["symbol"],
+            ticker=event["symbol"],
+            qty=float(qty),
+        )
     elif event["type"] == "TRADE" and event["securityType"] in {"EQUITY", "ETF"}:
         side = event["side"]
         qty = abs(Decimal(event["quantity"]))
@@ -136,13 +181,13 @@ def record(event):
     return row
 
 
-def history(access, account):
+def history(access, account, ledger="public"):
     rows, seen = {}, set()
     cursor = None
     while True:
         page = read(access, "history", account, cursor)
         for event in page["transactions"]:
-            row = record(event)
+            row = record(event, ledger)
             if rows.setdefault(row["id"], row) != row:
                 raise ValueError("Conflicting Public event ID")
         cursor = page["nextToken"]
@@ -153,13 +198,11 @@ def history(access, account):
         seen.add(cursor)
 
 
-def collect():
-    access = token()
-    accounts = read(access, "accounts")["accounts"]
-    (account,) = [a["accountId"] for a in accounts if a["accountType"] == "BROKERAGE"]
-    rows = history(access, account)
+def collect_account(access, account, kind):
+    ledger = ACCOUNTS[kind]
+    rows = history(access, account, ledger)
     portfolio = read(access, "portfolio", account)
-    if portfolio["accountId"] != account or portfolio["accountType"] != "BROKERAGE":
+    if portfolio["accountId"] != account or portfolio["accountType"] != kind:
         raise ValueError("Portfolio scope changed")
     units = {r["ticker"]: 0 for r in rows if r.get("ticker")}
     seen = set()
@@ -169,11 +212,30 @@ def collect():
             raise ValueError("Ambiguous portfolio position")
         seen.add(symbol)
         units[symbol] = float(position["quantity"])
-    return {
-        "records": rows,
-        "stated": {"public": float(portfolio["cash"])},
-        "units": {"public": units},
-    }
+    return ledger, rows, float(portfolio["cash"]), units
+
+
+def collect():
+    access = token()
+    accounts = [
+        (a["accountId"], a["accountType"])
+        for a in read(access, "accounts")["accounts"]
+        if a["accountType"] not in IGNORED
+    ]
+    kinds = [kind for _, kind in accounts]
+    if (
+        "BROKERAGE" not in kinds
+        or len(set(kinds)) != len(kinds)
+        or not set(kinds) <= set(ACCOUNTS)
+    ):
+        raise ValueError("Unexpected Public accounts. Verify the bindings.")
+    result = {"records": [], "stated": {}, "units": {}}
+    for account, kind in accounts:
+        ledger, rows, cash, units = collect_account(access, account, kind)
+        result["records"].extend(rows)
+        result["stated"][ledger] = cash
+        result["units"][ledger] = units
+    return result
 
 
 if __name__ == "__main__":
