@@ -260,7 +260,7 @@ FLOWS: dict[str, dict] = {
         "ready": "!!document.querySelector('#USER')",
         "fill": [("#USER", "username"), ("#password", "password")],
         "submit": "#mfaLogonButton",
-        "done": "location.href.includes('accountshome')",
+        "done": "location.pathname.includes('accountshome')",
         "twofa": {
             "always": False,
             "wait": "!!document.querySelector('#sendOTPCodeBtn,#send-otp-btn,#verificationCode,#otp')",

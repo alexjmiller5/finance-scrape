@@ -638,6 +638,13 @@ def test_done_markers_match_live_pages():
                   "console.log(" + m["FLOWS"]["bilt"]["done"] + ")")
         actual = subprocess.check_output(["node", "-e", script, json.dumps([path, body, log_out])], text=True).strip()
         assert actual == str(expected).lower(), f"bilt marker misclassified {path}"
+    # E*TRADE's logged-out redirect carries the account home in its TARGET parameter.
+    for url, expected in (
+            ("https://us.etrade.com/etx/hw/v2/accountshome", True),
+            ("https://us.etrade.com/etx/pxy/login?TARGET=https%3A%2F%2Fus.etrade.com%2Fetx%2Fhw%2Fv2%2Faccountshome", False)):
+        script = "const location = new URL(process.argv[1]); console.log(" + m["FLOWS"]["etrade"]["done"] + ")"
+        actual = subprocess.check_output(["node", "-e", script, url], text=True).strip()
+        assert actual == str(expected).lower(), f"etrade marker misclassified {url}"
 
 
 def test_generic_login_already_live_after_navigation():
