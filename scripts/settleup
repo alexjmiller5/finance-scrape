@@ -15,7 +15,8 @@ Every expense line that involves you:
 
 - You paid it: the line is matched to the transaction that paid it (any
   source, negative, not internal, not already claimed, within 3% of its USD
-  total and three days, or 8% when the charge prints the line's exact native
+  total and three days, or a week when it names the line's place at the exact
+  dollar amount, or 8% when the charge prints the line's exact native
   amount; a USD line's charge is never more than 2 cents lower than the line
   unless the charge is already filed under the purpose's kind of category;
   consecutive lines entered within four hours may share one charge,
@@ -87,6 +88,7 @@ TOL, DAYS, COMBO_TOL, COMBO_MAX, COMBO_USD_MAX, PAY_DAYS = 0.03, 3, 0.015, 8, 3,
 WINDOW = dt.timedelta(hours=4)
 CLAIM_DAYS = 60  # a hand-checked settlement may predate the transfer line by weeks
 NAMED_TOL = 0.08  # the card printed the exact native amount: only the rate differs
+PLACE_DAYS = 7  # a line entered late still finds the charge that names its place at the exact amount
 PRINTED_SLACK = 0.02  # a printed amount this close (tip, rounding) is a weaker match, further off a different purchase
 P2P = re.compile(r"^(sent to|received from|transfer to|from |to )|zelle|apple cash|\batm\b|withdr|\bbank\b", re.I)
 SHARE_COLS = ("id", "date", "amount", "category_id", "source", "source_id", "counterparty_id", "group", "origin", "note")
@@ -211,6 +213,11 @@ def _agrees(t: dict, ls: list[dict]) -> bool:
     return bool(own and cats and {FAMILY.get(c, c) for c in cats} == {FAMILY.get(own, own)})
 
 
+def _names_place(t: dict, ls: list[dict]) -> bool:
+    words = lambda s: set(re.findall(r"[a-z]{4,}", s.lower()))
+    return bool(words(t.get("name") or "") & {w for l in ls for w in words(l["purpose"])})
+
+
 def match(lines: list[dict], txns: list[dict], me: set, rates: dict | None = None, group=None, fixed: dict | None = None) -> dict:
     """{line n: (source, source_id)} for the lines you paid alone; `fixed` holds hand-checked pairs."""
     rates, out = rates or {}, dict(fixed or {})
@@ -239,10 +246,11 @@ def match(lines: list[dict], txns: list[dict], me: set, rates: dict | None = Non
                 continue
             if named is not True and not _plausible(t, u):
                 continue
-            if days <= DAYS and (off <= tol or (named is True and off <= NAMED_TOL)):
-                exact = all(l["currency"] == "USD" for l in u) and abs(-t["amount"] - usd) < 0.005
+            exact = all(l["currency"] == "USD" for l in u) and abs(-t["amount"] - usd) < 0.005
+            place = exact and _names_place(t, u)
+            if days <= (PLACE_DAYS if place else DAYS) and (off <= tol or (named is True and off <= NAMED_TOL)):
                 score = (off + 0.01 * days + 0.005 * (len(u) - 1) - (0.05 if named is True else 0) + (0.03 if named == "close" else 0)
-                         - (0.02 if exact else 0))
+                         - (0.02 if exact else 0) - (0.05 if place else 0))
                 pairs.append((score, [l["n"] for l in u], (t["source"], t["source_id"])))
     for _, ns, k in sorted(pairs):
         if k not in used and not any(n in out for n in ns):
@@ -510,7 +518,7 @@ def main():
     rates = {k: float(v) for k, v in (r.split("=", 1) for r in a.rate)}
     lines = parse(open(a.csv, "rb").read())
     days = [l["when"].date() for l in lines]
-    lo, hi = (min(days) - dt.timedelta(days=DAYS + 1)).isoformat(), (max(days) + dt.timedelta(days=PAY_DAYS + 30)).isoformat()
+    lo, hi = (min(days) - dt.timedelta(days=PLACE_DAYS + 1)).isoformat(), (max(days) + dt.timedelta(days=PAY_DAYS + 30)).isoformat()
     categories = soma("sql", "SELECT id, name, kind, parent_id FROM categories WHERE deleted_at IS NULL")
     load_families(categories)
     kinds = {r["name"]: r["kind"] for r in categories}

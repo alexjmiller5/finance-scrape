@@ -154,6 +154,13 @@ um = su.match(usd, [txn("ride", "2031-05-07", -27.38, "UBER *TRIP"), txn("cafe",
                     txn("lab", "2031-05-09", -8.70, "LAB", category="Healthcare"), txn("oki", "2031-05-03", -61.34, "RAMEN SHOP", category="Dining")], me={"Me"})
 assert um == {5: ("card", "oki"), 3: ("card", "ride")}, "a USD charge can grow by a tip, never shrink"
 
+# a charge naming the place at the exact dollar amount is the line's, even entered days late with a near amount closer by
+late = su.parse(export(line("Me", "37.18", "USD", "Me;F1", "18.59;18.59", "Xian famous foods", "2030-11-02 11:54:10", "", "37.18")))
+near = txn("tacos", "2030-10-31", -37.12, "TST*LOS TACOS NO.1", category="Dining")
+assert su.match(late, [near, txn("xian", "2030-10-29", -37.18, "TST*XIAN FAMOUS FOODS - New York NY", category="Dining")], {"Me"}) == {2: ("card", "xian")}
+assert su.match(late, [near, txn("other", "2030-10-29", -37.18, "SOME DINER", category="Dining")], {"Me"}) == {2: ("card", "tacos")}, "the wider window needs the name"
+assert su.match(late, [txn("xian", "2030-10-20", -37.18, "TST*XIAN FAMOUS FOODS - New York NY", category="Dining")], {"Me"}) == {}, "and stays within a week"
+
 # the exact dollar amount outranks a near one a day closer
 ex = su.parse(export(line("Me", "18.76", "USD", "Me", "18.76", "Sandwich at the airport", "2031-06-17 16:40:00", "", "18.76"),
                      line("Me", "18.73", "USD", "F1;F2", "9.37;9.36", "F1 and F2 dinner", "2031-06-18 13:09:00", "", "18.73")))
