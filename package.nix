@@ -1,7 +1,12 @@
 { lib, python3, bun, makeWrapper, stdenvNoCC }:
 
 let
-  python = python3.withPackages (ps: [ ps.websockets ps.httpx ps.pdfplumber ]);
+  # pdfplumber's test-only inputs pull in pandas-stubs and tables, whose failing tests would block every install.
+  python = python3.withPackages (ps: [
+    ps.websockets
+    ps.httpx
+    (ps.pdfplumber.overridePythonAttrs { doCheck = false; })
+  ]);
 in
 stdenvNoCC.mkDerivation {
   pname = "finance-scrape";
