@@ -277,6 +277,7 @@ FLOWS: dict[str, dict] = {
     "fidelity": {
         "item": True,
         "url": "https://digital.fidelity.com/prgw/digital/login/full-page",
+        "no_webauthn": True,
         "overlays": [],
         "ready": "!!document.querySelector('#dom-username-input')",
         "fill": [("#dom-username-input", "username"), ("#dom-pswd-input", "password")],
@@ -580,6 +581,16 @@ NO_WEBAUTHN_JS = """(() => { const fail = () => Promise.reject(new DOMException(
   try { Object.defineProperty(navigator.credentials, 'get', {value: fail, configurable: true}); Object.defineProperty(navigator.credentials, 'create', {value: fail, configurable: true}); } catch (e) {}
   if (window.PublicKeyCredential) { try { PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false); PublicKeyCredential.isConditionalMediationAvailable = () => Promise.resolve(false); } catch (e) {} } })()"""
 
+async def block_passkey(tab, flow: dict) -> None:
+    """Sites that try a passkey first (Uber, CVS, Fidelity) pop a native sheet that
+    blocks the page until a human cancels it. Make the WebAuthn call fail at once,
+    so the page falls back to its SMS/password path on its own."""
+    if flow.get("no_webauthn"):
+        await tab.send("Page.enable")  # without it the on-new-document script never fires
+        await tab.send("Page.addScriptToEvaluateOnNewDocument", source=NO_WEBAUTHN_JS)
+        await tab.js(NO_WEBAUTHN_JS)
+
+
 GENERIC_JS = {
     # every finder walks open shadow roots too (aa.com, united.com render the form inside web components)
     "_deep": """const deep=(root,sel)=>{const out=[...root.querySelectorAll(sel)]; root.querySelectorAll('*').forEach(e=>{if(e.shadowRoot) out.push(...deep(e.shadowRoot,sel));}); return out;};
@@ -672,13 +683,7 @@ async def generic_login(source: str, cfg: dict, port: int) -> str:
     # (Chipotle) texts the code on the very first click, attaching to a remote Chrome
     # can take a while, and forwarded texts carry the phone's own timestamp. The
     # newest message is checked first, so a fresher code always wins over an older one.
-    if cfg.get("no_webauthn"):
-        # sites that try a passkey first (Uber, CVS) pop a native macOS sheet that
-        # blocks the page until a human cancels it - make the WebAuthn call fail at
-        # once instead, so the page falls back to its SMS/password path on its own
-        await tab.send("Page.enable")  # without it the on-new-document script never fires
-        await tab.send("Page.addScriptToEvaluateOnNewDocument", source=NO_WEBAUTHN_JS)
-        await tab.js(NO_WEBAUTHN_JS)
+    await block_passkey(tab, cfg)
     requested = STARTED_AT - timedelta(seconds=30)
     if debug := bool(os.environ.get("LOGIN_DEBUG")):
         print("debug: cutoff", requested.isoformat(timespec="seconds"), "attached at", datetime.now(timezone.utc).isoformat(timespec="seconds"), file=sys.stderr)
@@ -851,6 +856,7 @@ async def do_login(source: str, flow: dict, port: int) -> str:
     tf = flow.get("twofa")
     resuming = bool(tf and await tab.js(tf["wait"]))
     if not resuming:
+        await block_passkey(tab, flow)
         await tab.goto(flow["url"])
         if flow.get("recover"):
             await tab.js(flow["recover"])

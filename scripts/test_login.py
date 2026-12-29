@@ -140,6 +140,33 @@ def check_authenticated_prompt():
     assert tab.deferred
 
 
+def check_fidelity_blocks_passkey_before_loading():
+    """A passkey sheet hangs an unattended login, so it is blocked before the page loads."""
+    module = {"__name__": "login_test", "__file__": str(Path(__file__).with_name("login"))}
+    exec(src.replace("import websockets", ""), module)
+    calls = []
+
+    class Loaded(Exception):
+        pass
+
+    class PasskeyTab:
+        async def js(self, expression):
+            return False
+
+        async def send(self, method, **params):
+            calls.append((method, params.get("source")))
+
+        async def goto(self, url):
+            raise Loaded
+
+    with patch.dict(module, {"Tab": SimpleNamespace(attach=AsyncMock(return_value=PasskeyTab()))}):
+        try:
+            asyncio.run(module["do_login"]("fidelity", module["FLOWS"]["fidelity"], 9222))
+        except Loaded:
+            pass
+    assert ("Page.addScriptToEvaluateOnNewDocument", module["NO_WEBAUTHN_JS"]) in calls, calls
+
+
 def check_trusted_click_targets_tab():
     """A hidden owned target must receive focus before trusted mouse input."""
     module = {"__name__": "login_test", "__file__": str(Path(__file__).with_name("login"))}
@@ -770,6 +797,7 @@ def main() -> int:
     check_next_references()
     check_resumed_challenge()
     check_authenticated_prompt()
+    check_fidelity_blocks_passkey_before_loading()
     check_trusted_click_targets_tab()
     check_us_bank_session_route()
     check_trusted_fill_targets_tab()
