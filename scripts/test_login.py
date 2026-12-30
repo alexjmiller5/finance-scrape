@@ -167,6 +167,41 @@ def check_fidelity_blocks_passkey_before_loading():
     assert ("Page.addScriptToEvaluateOnNewDocument", module["NO_WEBAUTHN_JS"]) in calls, calls
 
 
+def check_push_approval():
+    """An app-approval screen has no code: send one notification and wait for the dashboard."""
+    module = {"__name__": "login_test", "__file__": str(Path(__file__).with_name("login"))}
+    exec(src.replace("import websockets", ""), module)
+    flow = module["FLOWS"]["fidelity"]
+    push = flow["twofa"]["push"]
+    assert push in flow["twofa"]["wait"]
+
+    def login(approved):
+        clicks = []
+
+        class PushTab:
+            async def js(self, expression):
+                return expression != flow["done"]
+
+            async def wait(self, expression, timeout):
+                return approved if expression == flow["done"] else True
+
+            async def click(self, selector):
+                clicks.append(selector)
+
+        with patch.dict(module, {"Tab": SimpleNamespace(attach=AsyncMock(return_value=PushTab())),
+                                 "sms_code": lambda *args: (_ for _ in ()).throw(AssertionError("no text is coming"))}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                result = asyncio.run(module["do_login"]("fidelity", flow, 9222))
+            except SystemExit as error:
+                result = str(error)
+        assert clicks == [push], clicks
+        return result
+
+    assert login(True) == "logged in"
+    assert "phone approval did not arrive" in login(False)
+
+
 def check_trusted_click_targets_tab():
     """A hidden owned target must receive focus before trusted mouse input."""
     module = {"__name__": "login_test", "__file__": str(Path(__file__).with_name("login"))}
@@ -798,6 +833,7 @@ def main() -> int:
     check_resumed_challenge()
     check_authenticated_prompt()
     check_fidelity_blocks_passkey_before_loading()
+    check_push_approval()
     check_trusted_click_targets_tab()
     check_us_bank_session_route()
     check_trusted_fill_targets_tab()

@@ -285,7 +285,9 @@ FLOWS: dict[str, dict] = {
         "done": "location.href.includes('portfolio/summary')",
         "twofa": {
             "always": False,
-            "wait": "!!document.querySelector('#dom-channel-list-primary-button') || !!document.querySelector('#dom-otp-code-input') || !!document.querySelector('#dom-try-another-way-link')",
+            "wait": "!!document.querySelector('#dom-channel-list-primary-button') || !!document.querySelector('#dom-otp-code-input') || !!document.querySelector('#dom-try-another-way-link') || !!document.querySelector('#dom-push-primary-button')",
+            # An account with app approval on gets this screen and no text option.
+            "push": "#dom-push-primary-button",
             # Only escape to "try another way" when the delivery buttons are
             # NOT showing - clicking it on the delivery screen navigates away.
             "send": [
@@ -910,6 +912,14 @@ async def do_login(source: str, flow: dict, port: int) -> str:
             # An already-visible code belongs to the current challenge, not
             # a new login. Do not request another SMS while resuming it.
             requested = STARTED_AT - (timedelta(minutes=5) if resuming else timedelta(seconds=30))
+            if (push := tf.get("push")) and await tab.js(f"!!document.querySelector({json.dumps(push)})"):
+                if before := tf.get("before_submit"):
+                    await tab.js(before)
+                await tab.click(push)
+                print(f"{source}: approve the sign-in in its phone app", file=sys.stderr, flush=True)
+                if await tab.wait(flow["done"], 180):
+                    return "logged in"
+                raise SystemExit(f"{source}: the phone approval did not arrive - have the phone in hand, then run login again")
             code_sel = tf.get("code_sel")
             if js := tf.get("code_sel_js"):
                 code_sel = await tab.js(js)
