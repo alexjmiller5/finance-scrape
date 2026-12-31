@@ -29,7 +29,7 @@ COMMANDS = {
 HELP = f"""usage: {NAME} <command> [options]   ({NAME} <command> --help for its options)
 
 commands:
-""" + "\n".join(f"  {name:<20}{text}" for name, text in COMMANDS.items()) + f"""
+""" + "\n".join(f"  {name:<22}{text}" for name, text in COMMANDS.items()) + f"""
 
 examples:
   CDP_TARGET=<tab> {NAME} login bofa --port 9222
