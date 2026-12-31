@@ -254,6 +254,15 @@ stored = {"shares": {s["id"]: s for s in again["shares"]}, "overlay": {o["id"]: 
 assert su.diff(again, stored) == {"shares": [], "overlay": [], "provenance": []}
 tomb = {**stored, "shares": {k: {**v, "amount": 0.0, "deleted_at": "2032-10-28T00:00:00.000Z"} for k, v in stored["shares"].items()}}
 assert su.diff(again, tomb)["shares"] == [], "a soft-deleted share is never revived"
+# evidence enriched after the import (context added, locator cleared) and a note someone extended both survive a rerun
+rich = {**stored, "shares": {k: {**v, "note": v["note"] + ". Confirmed by hand"} for k, v in stored["shares"].items()},
+        "provenance": {k: {**v, "from_ref": None, "field": "category", "detail": su.json.dumps({**su.json.loads(v["detail"]), "context": "full line"})}
+                       for k, v in stored["provenance"].items()}}
+assert su.diff(again, rich) == {"shares": [], "overlay": [], "provenance": []}
+# a changed fact is still written
+moved_edge = {k: {**v, "detail": su.json.dumps({**su.json.loads(v["detail"]), "cue": "old purpose"})} for k, v in rich["provenance"].items()}
+assert len(su.diff(again, {**rich, "provenance": moved_edge})["provenance"]) == len(again["edges"])
+assert su.diff(again, {**stored, "shares": {k: {**v, "note": "old"} for k, v in stored["shares"].items()}})["shares"], "a different note is refreshed"
 # A complete CSV with an unresolved identity/FX line is still an incomplete
 # plan: applying it must not remove that line's previously imported share.
 import contextlib

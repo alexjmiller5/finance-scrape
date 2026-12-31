@@ -453,6 +453,13 @@ def with_ids(rows: list[dict], ids: dict) -> list[dict]:
             if "category" in r else r for r in rows]
 
 
+def _enriched(table: str, planned: dict, cur: dict) -> bool:
+    """The stored row says what the plan says and more (added context, an extended note): a rerun must not strip it."""
+    if table == "provenance":
+        return json.loads(planned["detail"]).items() <= json.loads(cur.get("detail") or "{}").items()
+    return table == "shares" and bool(planned.get("note")) and (cur.get("note") or "").startswith(planned["note"])
+
+
 def diff(p: dict, stored: dict) -> dict:
     """Rows of the plan that differ from what is stored (tombstoned rows are never revived)."""
     out = {}
@@ -463,6 +470,8 @@ def diff(p: dict, stored: dict) -> dict:
             if cur and cur.get("deleted_at"):
                 continue
             keys = [k for k in r if k in cols and k != "asserted_by"]
+            if cur and _enriched(table, r, cur):
+                keys = [k for k in keys if k not in ("note", "detail", "from_ref", "field")]
             if cur is None or any(_norm(cur.get(k)) != _norm(r[k]) for k in keys):
                 out[table].append({k: r[k] for k in r if k in cols})
     return out
