@@ -29,7 +29,7 @@ class RewardsTest(unittest.TestCase):
         rows = br.parse(row() + row("$1.00 CR", "(1.50)"))
         self.assertEqual(rows[0]["state"], "pending")
         self.assertEqual(rows[0]["units_delta"], "26.25")
-        self.assertEqual(rows[0]["parts"], ["15", "11.25"])
+        self.assertEqual(rows[0]["parts"], [{"kind": "base", "units": "15"}, {"kind": "bonus", "units": "11.25"}])
         self.assertEqual(rows[1]["units_delta"], "-1.5")
         self.assertEqual(rows[1]["purchase_amount"], "1")
         self.assertEqual(rows[1]["kind"], "reversal")
@@ -53,6 +53,60 @@ class RewardsTest(unittest.TestCase):
                      [dict(txn, date="2030-01-01")]]:
             self.assertIsNone(br.link([reward], txns, "card-1")[0]["source_id"])
         self.assertTrue(all(r["source_id"] is None for r in br.link([reward, reward], [txn], "card-1")))
+
+    def test_statement_text_decides_when_the_bank_payee_is_rewritten_or_shared(self):
+        reward = dict(br.parse(row())[0], merchant="ACME*2 RIDES-SPRINGFIELD,ST")
+        txn = dict(id="txn-1", account_id="card-1", date="2030-01-02", posted_date="2030-01-03",
+                   amount=-10, payee="Bike Company", name="ACME*2 RIDES SPRINGFIELD ST")
+        self.assertEqual(br.link([reward], [txn], "card-1")[0]["source_id"], "txn-1")
+        # A shared city is a weak match: the closest statement text wins, a tie stays unlinked.
+        other = dict(txn, id="txn-2", payee="Tea Shop", name="TEA SHOP SPRINGFIELD ST")
+        tea = dict(reward, merchant="TEA SHOP-SPRINGFIELD,ST")
+        self.assertEqual([r["source_id"] for r in br.link([reward, tea], [txn, other], "card-1")],
+                         ["txn-1", "txn-2"])
+        vague = dict(reward, merchant="SPRINGFIELD")
+        self.assertIsNone(br.link([vague], [txn, other], "card-1")[0]["source_id"])
+
+    def test_identical_twins_link_only_when_every_pairing_is_equal(self):
+        reward = br.parse(row())[0]
+        txn = dict(id="txn-1", account_id="card-1", date="2030-01-02",
+                   posted_date="2030-01-03", amount=-10, payee="EXAMPLE MARKET")
+        pair = [txn, dict(txn, id="txn-2")]
+        self.assertEqual({r["source_id"] for r in br.link([reward, dict(reward)], pair, "card-1")},
+                         {"txn-1", "txn-2"})
+        for rewards in ([reward, dict(reward, units_delta="9")], [reward] * 3):
+            self.assertTrue(all(r["source_id"] is None for r in br.link(rewards, pair, "card-1")))
+
+    def test_activity_json(self):
+        def item(**over):
+            return {"transactionType": "Earned", "date": "01/02/2030", "postedDate": "01/03/2030",
+                    "description": "EXAMPLE MARKET-TOWN,ST", "trsnAmt": "$10.00", "amount": "$0.27",
+                    "rewardSplit": [{"type": "base", "amount": "$0.15", "description": "REWARDS BASE: X"},
+                                    {"type": "bonus", "amount": "$0.12", "description": "RELATIONSHIP BONUS: Y"}],
+                    **over}
+
+        def parse(*items):
+            return br.parse(json.dumps({"captures": [{"period": "p", "body": {"redeemActivity": items}},
+                                                     {"period": "q", "body": {"errorInfo": []}}]}))
+        earned, refund, unknown = parse(
+            item(), item(trsnAmt="$(4.00)", amount="$(0.06)", rewardSplit=[]), item(amount="", rewardSplit=[]),
+            item(transactionType="Redeemed", trsnAmt=""))
+        self.assertEqual((earned["purchase_amount"], earned["units_delta"], earned["state"]), ("-10", "0.27", "posted"))
+        self.assertEqual([p["units"] for p in earned["parts"]], ["0.15", "0.12"])
+        self.assertEqual((refund["purchase_amount"], refund["units_delta"], refund["kind"]), ("4", "-0.06", "reversal"))
+        self.assertIsNone(unknown["units_delta"])
+        award, = parse(item(trsnAmt="", rewardSplit=[]))
+        self.assertEqual(br.link([award], [], "card-1")[0]["source_id"], None)
+        for bad in (item(amount="$0.30"), item(transactionType="Odd")):
+            with self.assertRaises(ValueError):
+                parse(bad)
+        with self.assertRaises(ValueError):
+            br.parse('{"captures": [{"period": "p", "body": {}}]}')
+
+    def test_redemption_row_without_action_cell_is_skipped(self):
+        cells = ["Cash Rewards", "01/02/2030", "01/02/2030", "Redeemed", "", "$(9.00)"]
+        self.assertEqual(br.parse('<tr><td class="transaction-history-table__description">'
+                                  + "</td><td>".join(cells) + "</td></tr>"), [])
 
     def test_empty_table_is_missing_coverage(self):
         self.assertEqual(br.parse("<table></table>"), [])
@@ -99,7 +153,8 @@ class ImportTest(unittest.TestCase):
           CREATE TABLE txns_bofa (id, account_id, date, posted_date, amount, payee, name, status, deleted_at);
           CREATE TABLE reward_events (id PRIMARY KEY, component_id, event_key, kind, state, event_date,
             posted_date, units_delta TEXT, observed_at, period_start, period_end_exclusive, details,
-            supersedes_id, deleted_at, UNIQUE(component_id,event_key));
+            supersedes_id, deleted_at);
+          CREATE UNIQUE INDEX one_root ON reward_events (component_id, event_key) WHERE supersedes_id IS NULL;
           CREATE TABLE provenance (id PRIMARY KEY, to_kind, to_ref, rel, asserted_by, field, detail,
             from_kind, from_ref, deleted_at);
           INSERT INTO accounts VALUES ('card','bofa',NULL);
@@ -108,7 +163,7 @@ class ImportTest(unittest.TestCase):
           INSERT INTO reward_events (id,component_id,event_key,kind,state,units_delta,
             period_start,period_end_exclusive) VALUES
             ('statement','component','period','earn','posted','24.75','2030-01-01','2030-02-01'),
-            ('old','component','legacy','earn','pending','52.5',NULL,NULL);
+            ('old','component','legacy','earn','posted','51',NULL,NULL);
           INSERT INTO provenance (id,to_kind,to_ref,rel,from_kind,from_ref)
             VALUES ('old-link','reward_events','old','evidence_of','txn','bofa:legacy');
         """)
@@ -163,12 +218,24 @@ class ImportTest(unittest.TestCase):
         self.assertEqual([tuple(r) for r in captured], [
             ("posted", "reversal", "-1.5", None), ("posted", "earn", "26.25", None),
             ("pending", "earn", "60", None)])
-        self.assertEqual(self.db.execute("SELECT state FROM reward_events WHERE id='old'").fetchone()[0],
-                         "pending")
+        self.assertEqual(self.db.execute("SELECT units_delta FROM reward_events WHERE id='old'").fetchone()[0],
+                         "51")
         self.assertEqual(self.db.execute("SELECT count(*) FROM provenance").fetchone()[0], 7)
         self.writes.clear()
         self.run_capture(apply=True)
         self.assertEqual(self.writes, [])
+
+    def test_pending_reward_advances_once_when_the_issuer_posts_it(self):
+        self.db.execute("INSERT INTO reward_events (id,component_id,event_key,kind,state,units_delta) "
+                        "VALUES ('wait','component','waiting','earn','pending','26.25')")
+        self.db.execute("INSERT INTO provenance (id,to_kind,to_ref,rel,from_kind,from_ref) "
+                        "VALUES ('wait-link','reward_events','wait','evidence_of','txn','bofa:unique')")
+        first = self.run_capture(apply=True)
+        self.assertEqual((first["new"], first["advanced"], first["conflicts"]), (3, 1, 1))
+        head = self.db.execute("SELECT * FROM reward_events WHERE supersedes_id='wait'").fetchone()
+        self.assertEqual((head["event_key"], head["state"], head["units_delta"]), ("waiting", "posted", "26.25"))
+        again = self.run_capture(apply=True)
+        self.assertEqual((again["new"], again["advanced"], again["conflicts"]), (0, 0, 1))
 
     def test_retained_key_and_native_unit_checked_before_write(self):
         with patch.object(br, "soma", self.soma):

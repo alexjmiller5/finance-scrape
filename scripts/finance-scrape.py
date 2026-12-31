@@ -19,7 +19,8 @@ COMMANDS = {
     "public-history": "read Public activity and portfolio through its API",
     "plan-navs": "load workplace plan fund prices from retained captures",
     "statement-earnings": "record a card statement's printed rewards earnings",
-    "bofa-rewards": "extract Bank of America purchase rewards",
+    "bofa-rewards-capture": "read Bank of America purchase rewards from a signed-in tab",
+    "bofa-rewards": "import Bank of America purchase rewards from a capture",
     "benefit-ingest": "import benefit activity from a retained capture",
     "cash-deposits": "check ATM deposits against their cash legs",
     "ben-capture": "read benefit activity from a signed-in tab",
@@ -49,12 +50,12 @@ def main(argv):
     if command not in COMMANDS:
         print(f"{NAME}: unknown command {command!r}; see `{NAME} --help`", file=sys.stderr)
         return 2
-    if command == "ben-capture":
+    if command in ("ben-capture", "bofa-rewards-capture"):
         bun = shutil.which("bun")
         if not bun:
-            print(f"{NAME}: ben-capture needs bun on PATH", file=sys.stderr)
+            print(f"{NAME}: {command} needs bun on PATH", file=sys.stderr)
             return 1
-        os.execv(bun, [bun, str(HERE / "ben-capture.mjs"), *argv[1:]])
+        os.execv(bun, [bun, str(HERE / f"{command}.mjs"), *argv[1:]])
     os.execv(sys.executable, [sys.executable, str(HERE / command), *argv[1:]])
 
 

@@ -3,9 +3,9 @@
 # requires-python = ">=3.13"
 # dependencies = []
 # ///
-"""Extract BofA purchase rewards, or import from one retained HTML capture.
+"""Extract BofA purchase rewards, or import from one retained capture.
 
-Read rewards table HTML from stdin. --unit is the provider's native currency
+Read the rewards activity JSON or the older rewards table HTML from stdin. --unit is the provider's native currency
 or points. Extraction accepts optional transaction JSON. --retained-key and
 --asserted-by preview an import against the stored BofA ledger and statements.
 Use --apply to append the previewed facts. Existing chains are preserved.
@@ -70,7 +70,47 @@ def number(text):
     return format(value, "f").rstrip("0").rstrip(".") if "." in format(value, "f") else str(value)
 
 
+STATES = {"Pending": "pending", "Earned": "posted", "Posted": "posted", "Redeemed": "posted"}
+NOT_PURCHASES = {"Redeemed", "Transferred", "Expiring", "Conversion", "Adjusted"}
+
+
+def parse_json(capture):
+    """Rows of {"captures": [{"period", "body": <redeemActivity response>}]}."""
+    def money(text):
+        return number(text.replace("$", ""))
+
+    def day(text):
+        return datetime.strptime(text, "%m/%d/%Y").date().isoformat()
+
+    result = []
+    for part in capture["captures"]:
+        body = part["body"]
+        if "redeemActivity" not in body and "errorInfo" not in body:
+            raise ValueError(f"Unexpected BofA reward response for {part['period']}")
+        for row in body.get("redeemActivity", []):
+            status = row["transactionType"]
+            if status in NOT_PURCHASES:
+                continue
+            if status not in STATES:
+                raise ValueError(f"Unknown reward state: {status!r}")
+            units = money(row["amount"]) if row["amount"] else None
+            parts = [{"kind": p["type"], "units": money(p["amount"]), "native_label": p["description"]}
+                     for p in row.get("rewardSplit") or []]
+            if parts and units is not None and Decimal(units) != sum(Decimal(p["units"]) for p in parts):
+                raise ValueError("Reward total disagrees with base plus bonus")
+            result.append({"date": day(row["date"]), "posted_date": day(row["postedDate"]),
+                           "merchant": row["description"], "native_description": row["description"],
+                           "native_type": row.get("earnRewardTypeCode"),
+                           "state": STATES[status], "native_state": status,
+                           "purchase_amount": number(str(-Decimal(money(row["trsnAmt"])))) if row["trsnAmt"] else None,
+                           "units_delta": units, "parts": parts,
+                           "kind": "reversal" if units is not None and Decimal(units) < 0 else "earn"})
+    return result
+
+
 def parse(text):
+    if text.lstrip().startswith("{"):
+        return parse_json(json.loads(text))
     parser = Rows()
     parser.feed(text)
     parser.close()
@@ -80,15 +120,14 @@ def parse(text):
     for legacy, cells in parser.rows:
         if legacy and len(cells) == 8:
             _, date, posted, description, reward_type, status, amount, rewards = cells
+        elif not legacy and len(cells) > 3 and cells[3] in NOT_PURCHASES:
+            continue
         elif not legacy and len(cells) == 7:
             description, date, posted, status, amount, rewards, _ = cells
             reward_type = None
-            if status in {"Redeemed", "Transferred", "Expiring", "Conversion", "Adjusted"}:
-                continue
         else:
             raise ValueError("Unexpected BofA reward cells")
-        states = {"Pending": "pending", "Earned": "posted", "Posted": "posted", "Redeemed": "posted"}
-        if status not in states:
+        if status not in STATES:
             raise ValueError(f"Unknown reward state: {status!r}")
         credit = amount.endswith(" CR")
         amount = amount.removesuffix(" CR").removeprefix("$")
@@ -103,9 +142,9 @@ def parse(text):
                        "posted_date": datetime.strptime(posted, "%m/%d/%Y").date().isoformat(),
                        "merchant": description.split(" BASE:")[0],
                        "native_description": description, "native_type": reward_type,
-                       "state": states[status], "native_state": status,
+                       "state": STATES[status], "native_state": status,
                        "purchase_amount": number(str(purchase)), "units_delta": units,
-                       "parts": values[1:],
+                       "parts": [{"kind": k, "units": v} for k, v in zip(("base", "bonus"), values[1:])],
                        "kind": "redeem" if status == "Redeemed" or reward_type == "REDEMPTION"
                        else "reversal" if units is not None and Decimal(units) < 0 else "earn"})
     return result
@@ -117,16 +156,28 @@ def link(rows, transactions, account):
 
     candidates = []
     for row in rows:
-        matches = {t["id"] for t in transactions
+        overlap = {t["id"]: len(tokens(f"{t.get('payee') or ''} {t.get('name') or ''}") & tokens(row["merchant"]))
+                   for t in transactions
                    if t["account_id"] == account and t["date"] == row["date"]
                    and t.get("posted_date") == row["posted_date"]
-                   and Decimal(str(t["amount"])) == Decimal(row["purchase_amount"])
-                   and tokens(t.get("payee") or t.get("name") or "") & tokens(row["merchant"])}
-        candidates.append(sorted(matches))
+                   and row["purchase_amount"] is not None
+                   and Decimal(str(t["amount"])) == Decimal(row["purchase_amount"])}
+        best = max(overlap.values(), default=0)
+        candidates.append(sorted(t for t, shared in overlap.items() if best and shared == best))
     uses = Counter(candidate for matches in candidates for candidate in matches)
-    return [dict(row, candidates=matches,
-                 source_id=matches[0] if len(matches) == 1 and uses[matches[0]] == 1 else None)
-            for row, matches in zip(rows, candidates)]
+    # Identical twins: n rows with the same reward for n purchases. Any pairing gives every
+    # purchase the same reward, so take them in order.
+    twins = defaultdict(list)
+    for i, (row, matches) in enumerate(zip(rows, candidates)):
+        twins[json.dumps([row["date"], row["posted_date"], row["purchase_amount"], row["units_delta"],
+                          row["parts"], row["state"], matches])].append(i)
+    chosen = {}
+    for group in twins.values():
+        matches = candidates[group[0]]
+        if len(matches) == len(group) and all(uses[m] == len(group) for m in matches):
+            chosen.update(zip(group, matches))
+    return [dict(row, candidates=matches, source_id=chosen.get(i))
+            for i, (row, matches) in enumerate(zip(rows, candidates))]
 
 
 def compare_statements(rows, statements):
@@ -173,8 +224,7 @@ def event_rows(row, component, key, observed, actor):
              "details": {"schema_version": 1, "identity_method": "fingerprint",
                          "native_state": row["native_state"], "native_type": row["native_type"],
                          "native_description": row["native_description"], "transaction_ref": ref,
-                         "base_bonus": [{"kind": kind, "units": units}
-                                        for kind, units in zip(("base", "bonus"), row["parts"])]}}
+                         "base_bonus": row["parts"]}}
     edge = {"to_kind": "reward_events", "to_ref": event_id, "rel": "evidence_of",
             "asserted_by": actor, "field": "units_delta", "detail": {"row": row["capture_row"]}}
     evidence = dict(edge, id="rewards-evidence:" + digest(key, event_id), from_kind="takeout", from_ref=key)
@@ -207,7 +257,7 @@ def import_capture(raw, rows, account, unit, key, actor, apply):
                         f" AND posted_date BETWEEN {literal(start)} AND {literal(end)}")
     linked = link([dict(r, capture_row=i) for i, r in enumerate(rows, 1)], transactions, account)
     events, evidence, transaction_edges = [], [], []
-    existing, conflicts = 0, set()
+    existing, advanced, conflicts = 0, 0, set()
     eligible = [r for r in linked if r["source_id"] and r["units_delta"] is not None
                 and r["kind"] in {"earn", "reversal"}]
     candidates = [event_rows(r, component, key, retained["uploaded"], actor) for r in eligible]
@@ -226,11 +276,20 @@ def import_capture(raw, rows, account, unit, key, actor, apply):
     for event, source_edge, txn_edge in candidates:
         previous = list((by_key[event["event_key"]] | by_ref[txn_edge["from_ref"]]).values())
         if previous:
+            heads = [p for p in previous if not p["deleted_at"] and not p["superseded"]]
+            prior = heads[0] if len(heads) == 1 else None
+            if prior and prior["state"] == "pending" and event["state"] == "posted":
+                # The issuer settled a pending reward: the same logical event advances.
+                new_id = "re_" + digest(component, prior["event_key"], prior["id"])
+                events.append(dict(event, id=new_id, event_key=prior["event_key"], supersedes_id=prior["id"]))
+                evidence.append(dict(source_edge, id="rewards-evidence:" + digest(key, new_id), to_ref=new_id))
+                transaction_edges.append(dict(txn_edge, id="rewards-txn:" + digest(txn_edge["from_ref"], new_id),
+                                              to_ref=new_id))
+                advanced += 1
+                continue
             existing += 1
-            prior = previous[0]
-            same = (len(previous) == 1 and prior["state"] == event["state"]
-                    and prior["units_delta"] == event["units_delta"]
-                    and not any(prior[k] for k in ("deleted_at", "supersedes_id", "superseded")))
+            same = (prior is not None and prior["state"] == event["state"]
+                    and prior["units_delta"] == event["units_delta"])
             if same and prior["id"] == event["id"]:
                 transaction_edges.append(txn_edge)
             if not same:
@@ -247,12 +306,15 @@ def import_capture(raw, rows, account, unit, key, actor, apply):
                       " AND NOT EXISTS(SELECT 1 FROM reward_events s WHERE s.supersedes_id=e.id AND s.deleted_at IS NULL)")
     if apply:
         append_missing_edges(evidence)
-        if events:
-            soma("insert", "reward_events", payload=events)
+        # soma insert needs one column set per call
+        for batch in ([e for e in events if "supersedes_id" not in e],
+                      [e for e in events if "supersedes_id" in e]):
+            if batch:
+                soma("insert", "reward_events", payload=batch)
         append_missing_edges(transaction_edges)
     compared = [dict(r, source_id=None) if r["source_id"] in conflicts else r for r in linked]
     return {"account_id": account, "unit": unit, "coverage": "observed_rows",
-            "new": len(events), "existing": existing, "conflicts": len(conflicts),
+            "new": len(events), "advanced": advanced, "existing": existing, "conflicts": len(conflicts),
             "held": len(linked) - len(eligible), "linked": len(eligible),
             "statement_comparisons": compare_statements(compared, statements)}
 
