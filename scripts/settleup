@@ -615,14 +615,21 @@ def main():
         return
     if p["skipped"]:
         sys.exit("refusing writes: skipped export lines need resolved People mappings or FX evidence; inspect --dry-run")
-    # edges first, then parents (category off), then shares, then the other overlays, then the stale leftovers
+    # edges first, then parents (category off), then shares, then the other overlays. The stale shares go
+    # first: a line that replaces another on the same charge would otherwise sum past it. A rejected write brings them back
     upsert("provenance", w["provenance"])
     parents = {f"{s['source']}:{s['source_id']}" for s in p["shares"] if s.get("source")}
     upsert("overlay", [o for o in w["overlay"] if o["id"] in parents])
-    upsert("shares", w["shares"])
-    upsert("overlay", [o for o in w["overlay"] if o["id"] not in parents])
+    gone = f"WHERE id IN ({qlist(s['id'] for s in stale)})"
     if stale:
-        soma("sql", f"UPDATE shares SET deleted_at = updated_at WHERE id IN ({qlist(s['id'] for s in stale)})")
+        soma("sql", f"UPDATE shares SET deleted_at = updated_at {gone}")
+    try:
+        upsert("shares", w["shares"])
+    except SystemExit:
+        if stale:
+            soma("sql", f"UPDATE shares SET deleted_at = NULL {gone}")
+        raise
+    upsert("overlay", [o for o in w["overlay"] if o["id"] not in parents])
     for oid in stale_parents:  # a parent the export no longer splits gets its category back
         cat = next(s["category"] for s in stale if f"{s['source']}:{s['source_id']}" == oid)
         soma("sql", f'UPDATE overlay SET "group" = NULL, category_id = {q(cat_id.get(cat))} WHERE id = {q(oid)} AND deleted_at IS NULL '

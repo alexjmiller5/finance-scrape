@@ -346,3 +346,38 @@ share_writes = [w for w in writes if w.startswith("INSERT INTO shares")]
 assert share_writes and all('"category_id"' in w and "'dining'" in w for w in share_writes), share_writes
 assert not any('"category"' in w or "'Dining'" in w for w in writes), writes
 print("settleup: writes category ids")
+
+# A line that replaces another on the same charge: the stale share goes before the new one, and comes back if that is rejected.
+writes.clear()
+
+
+def swap_soma(*args):
+    if "SELECT * FROM shares WHERE" in str(args[-1]):
+        return [{"id": "old", "group": "trip-1", "origin": "settleup", "source": "card", "source_id": "a", "deleted_at": None,
+                 "category_id": "dining", "amount": -20.0, "date": "2030-04-21", "note": "Dinner"}]
+    return id_soma(*args)
+
+
+def reject_soma(*args):
+    out = swap_soma(*args)
+    if str(args[-1]).startswith("INSERT INTO shares"):
+        sys.exit("rejected")
+    return out
+
+
+for fake in (swap_soma, reject_soma):
+    writes.clear()
+    with tempfile.TemporaryDirectory() as directory:
+        csv_path = Path(directory) / "group.csv"
+        csv_path.write_bytes(paid)
+        argv = ["settleup", str(csv_path), "--group", "trip-1", "--me", "Me", "--evidence", "retained-test"]
+        with patch.object(sys, "argv", argv), patch.object(su, "soma", fake), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                su.main()
+            except SystemExit:
+                assert fake is reject_soma
+    on_shares = [w[:46] for w in writes if "shares" in w[:20]]
+    want = ["UPDATE shares SET deleted_at = updated_at WHER", "INSERT INTO shares"] + (["UPDATE shares SET deleted_at = NULL WHERE id I"] if fake is reject_soma else [])
+    assert len(on_shares) == len(want) and all(a.startswith(b) for a, b in zip(on_shares, want)), on_shares
+print("settleup: a replaced line swaps its share, and a rejected swap is undone")
