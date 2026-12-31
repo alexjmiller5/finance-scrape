@@ -62,8 +62,8 @@ class RewardsTest(unittest.TestCase):
         # A shared city is a weak match: the closest statement text wins, a tie stays unlinked.
         other = dict(txn, id="txn-2", payee="Tea Shop", name="TEA SHOP SPRINGFIELD ST")
         tea = dict(reward, merchant="TEA SHOP-SPRINGFIELD,ST")
-        self.assertEqual([r["source_id"] for r in br.link([reward, tea], [txn, other], "card-1")],
-                         ["txn-1", "txn-2"])
+        self.assertEqual([r["source_id"] for r in br.link([tea, reward], [txn, other], "card-1")],
+                         ["txn-2", "txn-1"])
         vague = dict(reward, merchant="SPRINGFIELD")
         self.assertIsNone(br.link([vague], [txn, other], "card-1")[0]["source_id"])
 
@@ -74,7 +74,8 @@ class RewardsTest(unittest.TestCase):
         pair = [txn, dict(txn, id="txn-2")]
         self.assertEqual({r["source_id"] for r in br.link([reward, dict(reward)], pair, "card-1")},
                          {"txn-1", "txn-2"})
-        for rewards in ([reward, dict(reward, units_delta="9")], [reward] * 3):
+        other = dict(reward, units_delta="9")
+        for rewards in ([reward, other], [reward, reward, other], [reward] * 3):
             self.assertTrue(all(r["source_id"] is None for r in br.link(rewards, pair, "card-1")))
 
     def test_activity_json(self):
@@ -154,6 +155,7 @@ class ImportTest(unittest.TestCase):
           CREATE TABLE reward_events (id PRIMARY KEY, component_id, event_key, kind, state, event_date,
             posted_date, units_delta TEXT, observed_at, period_start, period_end_exclusive, details,
             supersedes_id, deleted_at);
+          CREATE TABLE reward_estimates (source, source_id, component_id, part, superseded_by_id, deleted_at);
           CREATE UNIQUE INDEX one_root ON reward_events (component_id, event_key) WHERE supersedes_id IS NULL;
           CREATE TABLE provenance (id PRIMARY KEY, to_kind, to_ref, rel, asserted_by, field, detail,
             from_kind, from_ref, deleted_at);
@@ -224,6 +226,16 @@ class ImportTest(unittest.TestCase):
         self.writes.clear()
         self.run_capture(apply=True)
         self.assertEqual(self.writes, [])
+
+    def test_linked_reward_supersedes_only_its_own_total_estimate(self):
+        self.db.executemany("INSERT INTO reward_estimates VALUES ('bofa',?,?,?,NULL,NULL)",
+                            [("unique", "component", "total"), ("unique", "component", "bonus"),
+                             ("unique", "other", "total"), ("missing", "component", "total")])
+        query = "SELECT source_id,component_id,part FROM reward_estimates WHERE superseded_by_id IS NOT NULL"
+        self.run_capture()
+        self.assertEqual(self.db.execute(query).fetchall(), [])
+        self.run_capture(apply=True)
+        self.assertEqual([tuple(r) for r in self.db.execute(query)], [("unique", "component", "total")])
 
     def test_pending_reward_advances_once_when_the_issuer_posts_it(self):
         self.db.execute("INSERT INTO reward_events (id,component_id,event_key,kind,state,units_delta) "

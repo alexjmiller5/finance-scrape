@@ -312,6 +312,14 @@ def import_capture(raw, rows, account, unit, key, actor, apply):
             if batch:
                 soma("insert", "reward_events", payload=batch)
         append_missing_edges(transaction_edges)
+        # The issuer's own number replaces our estimate of the same reward.
+        actual = ("SELECT e.id FROM provenance p JOIN reward_events e ON e.id=p.to_ref WHERE p.to_kind='reward_events' "
+                  "AND p.from_kind='txn' AND p.rel='evidence_of' AND p.deleted_at IS NULL AND e.deleted_at IS NULL "
+                  "AND p.from_ref=reward_estimates.source||':'||reward_estimates.source_id "
+                  "AND e.component_id=reward_estimates.component_id "
+                  "AND NOT EXISTS(SELECT 1 FROM reward_events s WHERE s.supersedes_id=e.id AND s.deleted_at IS NULL)")
+        soma("sql", f"UPDATE reward_estimates SET superseded_by_id=({actual} LIMIT 1) WHERE part='total' "
+             f"AND deleted_at IS NULL AND superseded_by_id IS NULL AND component_id={literal(component)} AND EXISTS({actual})")
     compared = [dict(r, source_id=None) if r["source_id"] in conflicts else r for r in linked]
     return {"account_id": account, "unit": unit, "coverage": "observed_rows",
             "new": len(events), "advanced": advanced, "existing": existing, "conflicts": len(conflicts),
