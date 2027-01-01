@@ -322,7 +322,7 @@ def check_browser_regressions():
             def credential_read(name, field):
                 assert name == source, "fixture must never call a live credential service"
                 return {"username": "1234567890" if source == "delta" else "member@example.test",
-                        "password": "Fixture!234", "last name": "Example"}[field]
+                        "password": "Fixture!234"}[field]
 
             await page("<p>Not signed in</p>")
             with patch.object(module["Tab"], "attach", AsyncMock(return_value=tab)), \
@@ -361,9 +361,9 @@ def check_browser_regressions():
             if(e.isTrusted&&e.key.length===1)i.dataset.typed='yes';
             submit.disabled=![...r.querySelectorAll('input')].every(x=>x.value&&x.dataset.typed==='yes')})}});
           submit.onclick=()=>document.body.innerHTML='Award miles balance';</script>"""
-        singapore = """<button aria-label="Log in to access your account" onclick="
-          document.querySelector('main').hidden=false">LOG IN</button><a>Log in</a><main hidden>
-          <input name="krisflyernumber"><input type="password"><button class="dwc--SiaLogin__ButtonLogin" onclick="if(event.isTrusted)document.body.innerHTML='<div class=dwc--UserPanel__Panel>LOG OUT</div>'">LOG IN</button></main>"""
+        # Both live inputs share one id.
+        singapore = """<input id="autocomplete_" name="userName"><input id="autocomplete_" type="password"><button onclick="
+          if(document.querySelector('[name=userName]').value==='member@example.test')document.body.innerHTML='<div class=dwc--UserPanel__Panel>LOG OUT</div>'">LOG IN</button>"""
         hyatt = """<input name="email"><button onclick="window.badClicks=(window.badClicks||0)+1">SIGN IN WITH EMAIL</button><button onclick="document.body.innerHTML=
           '<form><input name=userId><input name=lastName><input type=password><button type=button onclick=finish()>SIGN IN</button></form>'">SIGN IN WITH PASSWORD</button>
           <script>function finish(){if(document.querySelector('[name=lastName]').value==='Example')document.body.innerHTML='Current point balance 1700'}</script>"""
@@ -709,6 +709,19 @@ def test_done_markers_match_live_pages():
         assert actual == str(expected).lower(), f"etrade marker misclassified {url}"
 
 
+def test_fields_sharing_an_id_get_their_own_selectors():
+    """singaporeair.com gives both login inputs one id; the password must never land in the username field."""
+    m = _login_module()
+    script = ("globalThis.CSS = {escape: x => x};"
+              "const el = type => ({type, name: type, id: 'same', dataset: {}, offsetParent: {}, getClientRects: () => [1], getAttribute: () => ''});"
+              "const user = el('text'), pass = el('password');"
+              "globalThis.document = {querySelectorAll: s => s === '#same' ? [user, pass] : s === 'input' ? [user, pass]"
+              " : s === 'input[type=password]' ? [pass] : []};"
+              "console.log(JSON.stringify([" + m["GENERIC_JS"]["user"].rstrip(";") + ", " + m["GENERIC_JS"]["pass"].rstrip(";") + "]))")
+    user, password = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+    assert user and password and user != password, (user, password)
+
+
 def test_generic_login_already_live_after_navigation():
     """A live session found only after opening the source's page is reported, not a missing login form."""
     m = _login_module()
@@ -818,6 +831,7 @@ def main() -> int:
     assert '#verify-otp-btn' in etrade_mfa['submit_js']
     assert '#Yes' in etrade_mfa['before_submit']
     test_done_markers_match_live_pages()
+    test_fields_sharing_an_id_get_their_own_selectors()
     test_generic_login_already_live_after_navigation()
     test_subject_only_login_mail()
     test_login_mail_allow_and_deny()

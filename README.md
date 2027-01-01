@@ -39,6 +39,10 @@ item = "banks/bofa"             # anything your credential_command understands
 port = 9400                       # fixed CDP port for this source's own Chrome profile
 sms_sender = "12345"              # the short code its 2FA texts come from
 
+[sources.hyatt]
+item = "travel/hyatt"
+last_name = "Example"             # Hyatt's sign-in form asks for it
+
 [sources.public]
 item = "brokers/public"
 field = "api-secret"              # the one field public-history reads

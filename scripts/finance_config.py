@@ -10,7 +10,7 @@ from pathlib import Path
 
 NAME = "finance-scrape"
 # field: the one credential field a single-value source (public) reads
-SOURCE_KEYS = {"item": str, "port": int, "sms_sender": str, "field": str}
+SOURCE_KEYS = {"item": str, "port": int, "sms_sender": str, "field": str, "last_name": str}
 TOP = {
     # argv that prints one credential field; {item} and {field} are filled in
     "credential_command": list,

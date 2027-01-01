@@ -73,10 +73,10 @@ GENERIC = {
     "american":   {"item": True, "url": "https://www.aa.com/loyalty/login", "keypress": True, "trusted_submit": True, "mfa_radio": "Text to", "send_button": "Send code", "sms_hint": "American", "done_re": r"Available award miles|Award miles balance", "shadow_text": True, "login_mail": {"from": "aa.com", "subject": r"login authentication request"}},
     "delta":      {"item": True, "url": "https://www.delta.com/login/loginPage", "done_re": r"\d[\d,]* miles"},
     "united":     {"item": True, "url": "https://www.united.com/en/us/account/sign-in", "open": "Sign in", "sms_hint": "United", "done_re": r"SIGN OUT|Sign out|Sign Out"},
-    "singapore":  {"item": True, "url": "https://www.singaporeair.com/en_UK/us/ppsclub-krisflyer/login/", "open_selector": "button[aria-label='Log in to access your account']", "open_ready": "!![...document.querySelectorAll('input[name=krisflyernumber]')].find(x=>x.offsetParent!==null)", "submit_selector": "button.dwc--SiaLogin__ButtonLogin", "done_selector": ".dwc--UserPanel__Panel", "trusted_submit": True, "sms_hint": "Singapore"},
+    "singapore":  {"item": True, "url": "https://www.singaporeair.com/customer-login", "done_selector": ".dwc--UserPanel__Panel", "trusted_submit": True, "sms_hint": "Singapore"},
     "tap":        {"item": True, "url": "https://www.flytap.com/en-us", "open_selector": "[aria-label='Login']", "open_ready": "!!document.querySelector('#loginPassword')?.checkVisibility()", "done_re": r"Logout|Log out|Bonus Miles balance"},
-    "amtrak":     {"item": True, "url": "https://www.amtrak.com/guestrewards/account-overview", "open": "Guest Rewards", "open2": "Sign In", "trusted_submit": True, "mfa_radio": "Send Text", "send_button": "SEND VERIFICATION CODE", "sms_hint": "Amtrak", "code_submit": "#phoneVerificationControl_but_verify_code", "done_re": r"Sign Out|Points Balance|Available Points"},
-    "hyatt":      {"item": True, "url": "https://www.hyatt.com/en-US/member/sign-in/traditional", "open_before_pass": "SIGN IN WITH PASSWORD", "extra_fields": {"input[name=lastName]": "last name"}, "sms_hint": "Hyatt", "done_re": r"SIGN OUT|Sign Out|Current Points|Current point balance|World of Hyatt points"},
+    "amtrak":     {"item": True, "url": "https://www.amtrak.com/guestrewards/account-overview", "open": "Guest Rewards", "open2": "Sign In", "trusted_submit": True, "mfa_radio": "Send Text", "send_button": "SEND VERIFICATION CODE", "sms_hint": "Amtrak", "code_submit": "#phoneVerificationControl_but_verify_code", "done_re": r"Sign Out|Points Balance|Available Points|Member # \d+\s+[\d,]+ points"},
+    "hyatt":      {"item": True, "url": "https://www.hyatt.com/en-US/member/sign-in/traditional", "open_before_pass": "SIGN IN WITH PASSWORD", "extra_config": {"input[name=lastName]": "last_name"}, "sms_hint": "Hyatt", "done_re": r"SIGN OUT|Sign Out|Current Points|Current point balance|World of Hyatt points"},
     "hilton":     {"item": True, "url": "https://www.hilton.com/en/hilton-honors/login/", "done_re": r"Welcome back|Sign out|Total Points"},
     "marriott":   {"item": True, "url": "https://www.marriott.com/sign-in.mi", "email_code": "marriott", "done_re": r"Sign Out|Points Balance"},
     "chipotle":   {"item": True, "url": "https://www.chipotle.com/rewards", "open": "SIGN IN / JOIN", "sms_hint": "Chipotle", "code_submit_text": "Verify", "done_re": r"YOU['’]VE GOT\s+\d[\d,]*\s+POINTS|MY REWARDS"},
@@ -596,7 +596,8 @@ async def block_passkey(tab, flow: dict) -> None:
 GENERIC_JS = {
     # every finder walks open shadow roots too (aa.com, united.com render the form inside web components)
     "_deep": """const deep=(root,sel)=>{const out=[...root.querySelectorAll(sel)]; root.querySelectorAll('*').forEach(e=>{if(e.shadowRoot) out.push(...deep(e.shadowRoot,sel));}); return out;};
-        const vis=e=>e.offsetParent!==null && !e.disabled && e.getClientRects().length>0; const tag=(e,p)=>{if(!e.id) e.id=p+'_'+Math.random().toString(36).slice(2,8); return '#'+CSS.escape(e.id);};
+        const vis=e=>e.offsetParent!==null && !e.disabled && e.getClientRects().length>0; const tag=(e,p)=>{if(!e.id) e.id=p+'_'+Math.random().toString(36).slice(2,8); const id='#'+CSS.escape(e.id); if(deep(document,id).length<2) return id;
+        e.dataset.login=p; return '[data-login='+p+']';};  // two fields can share one id (singaporeair.com)
         const desc=i=>((i.name||'')+' '+(i.id||'')+' '+(i.autocomplete||'')+' '+(i.placeholder||'')+' '+(i.getAttribute('aria-label')||''));""",
     "user": """(() => {%s const ins=deep(document,'input').filter(vis).filter(i=>/^(text|email|tel)$/.test(i.type||'text'));
         const u=ins.find(i=>/email|user|login|member|account|^id$|username|skymiles|aadvantage|mileage|number|phone/i.test(desc(i)))||ins[0]; return u?tag(u,'g_user'):'';})()""",
@@ -713,7 +714,7 @@ async def generic_login(source: str, cfg: dict, port: int) -> str:
         await tab.js(GENERIC_JS["click_text"] % (GENERIC_JS["_deep"], json.dumps(before)))
         await asyncio.sleep(3)
     creds = {field: op_read(source, field) for field in ("username", "password")}
-    extra = {sel: op_read(source, label) for sel, label in (cfg.get("extra_fields") or {}).items()}
+    extra = {sel: finance_config.source(CONFIG, source, key) for sel, key in (cfg.get("extra_config") or {}).items()}
     filled_user = filled_pass = False
     debug = bool(os.environ.get("LOGIN_DEBUG"))
     for _ in range(10):  # username-first, then password, possibly on separate screens

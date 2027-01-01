@@ -60,6 +60,7 @@ port = 9420
 
 [sources.hyatt]
 item = "fixture/hyatt"
+last_name = "Example"
 port = 9419
 
 [sources.jetblue]
